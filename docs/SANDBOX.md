@@ -35,6 +35,10 @@ from disposable per-task **worker** containers (`artex-worker:local`).
    ranges: the runner reads the networks when it creates the proxy and passes
    the list as `ARTEX_NEVER_CIDRS`. The host's other addresses (LAN, public)
    stay reachable when a scope covers them.
+   Management overlay ranges `100.64.0.0/10` and `fd7a:115c:a1e0::/48`
+   (including mapped/NAT64/6to4 forms) are also denied regardless of scope,
+   including by panel tools using `EgressPolicy`. LLM/notification endpoint
+   exceptions do not open task egress. See [management-network destinations](../SECURITY.md#management-network-destinations).
    `ARTEX_TASK_DNS` can pin the proxy's resolver; the worker never resolves
    names. Logs one JSON line per connection to `/app/data/egress-audit/<id>/egress.jsonl` and stdout.
 

@@ -15,6 +15,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/Autumn-27/artex/internal/managementnet"
 )
 
 // Metadata and reserved private prefixes denied by default unless explicitly
@@ -131,6 +133,8 @@ func (l *EgressLogger) Log(e EgressLogEntry) {
 
 // egressScopeHint makes sandbox egress denials non-silent regarding target-gate approvals.
 const egressScopeHint = " (approve target in Task Scope; target-gate approval only clears the tool gate and does not widen worker egress)"
+
+var errManagementNetwork = errors.New("egress denied: protected management network; task scope cannot allow this destination")
 
 type EgressPolicy struct {
 	TaskID   string
@@ -302,6 +306,11 @@ func (p *EgressPolicy) current(ctx context.Context) (*EgressPolicy, error) {
 }
 
 func (p *EgressPolicy) inNever(addr netip.Addr) bool {
+	// Apply to panel tools too, without a runner-supplied Never list. Scope and
+	// service-specific endpoint allowances cannot open management networks.
+	if managementnet.Contains(addr) {
+		return true
+	}
 	addr = addr.Unmap()
 	for _, pfx := range p.Never {
 		if pfx.Contains(addr) {
@@ -424,6 +433,9 @@ func (p *EgressPolicy) ResolveAndCheck(ctx context.Context, host string) (netip.
 	// Literal IP target: allowed ONLY if explicitly in ARTEX_SCOPE_CIDRS.
 	if addr, err := netip.ParseAddr(h); err == nil {
 		addr = addr.Unmap()
+		if managementnet.Contains(addr) {
+			return addr, errManagementNetwork
+		}
 		if !p.ipInScopeCIDR(addr) {
 			return addr, fmt.Errorf("egress denied: IP %s is not in task scope CIDRs%s", addr, egressScopeHint)
 		}
@@ -442,8 +454,13 @@ func (p *EgressPolicy) ResolveAndCheck(ctx context.Context, host string) (netip.
 	// Prefer an allowed IPv4 address over IPv6 so dual-stack domains work on
 	// IPv4-only Docker/Kubernetes egress networks where DialPinned dials once.
 	var fallbackV6 netip.Addr
+	managementBlocked := false
 	for _, rawAddr := range addrs {
 		addr := rawAddr.Unmap()
+		if managementnet.Contains(addr) {
+			managementBlocked = true
+			continue
+		}
 		allowed := (rawAddr.Zone() == "" && p.ipInScopeCIDR(addr)) || (!isDefaultDeniedAddr(rawAddr) && !p.inNever(addr))
 		if !allowed {
 			continue
@@ -457,6 +474,9 @@ func (p *EgressPolicy) ResolveAndCheck(ctx context.Context, host string) (netip.
 	}
 	if fallbackV6.IsValid() {
 		return fallbackV6, nil
+	}
+	if managementBlocked {
+		return netip.Addr{}, errManagementNetwork
 	}
 	return addrs[0].Unmap(), fmt.Errorf("egress denied: %q resolved only to disallowed/private/non-public address %s", h, addrs[0].Unmap())
 }
@@ -541,6 +561,9 @@ func (p *EgressPolicy) CheckURL(ctx context.Context, rawURL string) error {
 	// Literal IP target: allowed ONLY if explicitly in ScopeCIDRs.
 	if addr, err := netip.ParseAddr(host); err == nil {
 		addr = addr.Unmap()
+		if managementnet.Contains(addr) {
+			return errManagementNetwork
+		}
 		if !p.ipInScopeCIDR(addr) {
 			return fmt.Errorf("egress denied: IP %s is not in task scope CIDRs%s", addr, egressScopeHint)
 		}
@@ -558,6 +581,9 @@ func (p *EgressPolicy) CheckURL(ctx context.Context, rawURL string) error {
 	}
 	for _, rawAddr := range addrs {
 		addr := rawAddr.Unmap()
+		if managementnet.Contains(addr) {
+			return errManagementNetwork
+		}
 		allowedByScope := rawAddr.Zone() == "" && p.ipInScopeCIDR(addr)
 		if !allowedByScope && (isDefaultDeniedAddr(rawAddr) || p.inNever(addr)) {
 			return fmt.Errorf("egress denied: %q resolved to disallowed/private/non-public address %s", host, addr)
