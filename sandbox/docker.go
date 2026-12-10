@@ -33,6 +33,8 @@ type DockerConfig struct {
 	HostWorkspaceRoot string                // host path used in Docker bind mounts (defaults to WorkspaceRoot)
 	AuditRoot         string                // proxy-only egress audit log dir (never mounted into worker)
 	HostAuditRoot     string                // host path used in Docker bind mounts for AuditRoot
+	CADir             string                // local traffic-recorder CA dir (default <AuditRoot>/../ca); see sandbox/record.go
+	HostCADir         string                // host path used in Docker bind mounts for CADir
 	TaskNetPrefix     string                // default artex-task-
 	EgressNet         string                // default egress-net
 	// TaskDNS overrides the DNS servers of the egress proxy. The worker does
@@ -73,10 +75,12 @@ func cleanupContext(ctx context.Context) (context.Context, context.CancelFunc) {
 
 // DockerBackend implements Backend using Docker Engine's Unix socket REST API.
 type DockerBackend struct {
-	cfg   DockerConfig
-	http  *http.Client
-	mu    sync.Mutex
-	tasks map[string]*taskContainers
+	cfg     DockerConfig
+	http    *http.Client
+	mu      sync.Mutex
+	tasks   map[string]*taskContainers
+	caOnce  sync.Once
+	caErr   error
 }
 
 // NewDockerBackend creates a DockerBackend talking to cfg.SocketPath.
@@ -101,6 +105,12 @@ func NewDockerBackend(cfg DockerConfig) *DockerBackend {
 	}
 	if cfg.HostAuditRoot == "" {
 		cfg.HostAuditRoot = cfg.AuditRoot
+	}
+	if cfg.CADir == "" {
+		cfg.CADir = filepath.Join(filepath.Dir(cfg.AuditRoot), "ca")
+	}
+	if cfg.HostCADir == "" {
+		cfg.HostCADir = filepath.Join(filepath.Dir(cfg.HostAuditRoot), "ca")
 	}
 	if cfg.TaskNetPrefix == "" {
 		cfg.TaskNetPrefix = DefaultTaskNetPrefix
@@ -634,6 +644,65 @@ func (b *DockerBackend) localAuditDir(taskID string) string {
 	return filepath.Join(b.cfg.AuditRoot, taskID)
 }
 
+// ensureRecordingCA generates the local traffic-recorder CA (sandbox/record.go)
+// at most once per process, reusing it across every task's egress proxy.
+// Only a code-path error (unwritable CADir, etc.) is returned; callers treat
+// a failure here as "recording unavailable for this task" and proceed
+// without it rather than refusing to start the task.
+func (b *DockerBackend) ensureRecordingCA() error {
+	b.caOnce.Do(func() {
+		b.caErr = EnsureRecordingCA(b.cfg.CADir)
+		if b.caErr != nil {
+			log.Printf("[runner] traffic recorder CA unavailable, worker traffic will not be recorded: %v", b.caErr)
+		}
+	})
+	return b.caErr
+}
+
+// resolveHostCADir mirrors resolveHostAuditRoot: when HostCADir is left at
+// its relative default, filepath.Abs resolves it against the runner
+// process's own container-internal cwd, not the host filesystem, producing
+// a bind-mount source that Docker silently auto-creates as an empty
+// directory (observed as /data/ca instead of <project>/data/ca). Resolve it
+// the same way resolveHostAuditRoot does: ask the Docker daemon for this
+// container's own mounts and read back the host path bound to CADir; fall
+// back to deriving it from the resolved audit root's sibling, mirroring how
+// CADir itself defaults relative to AuditRoot.
+func (b *DockerBackend) resolveHostCADir(ctx context.Context) string {
+	if filepath.IsAbs(b.cfg.HostCADir) && b.cfg.HostCADir != b.cfg.CADir {
+		return b.cfg.HostCADir
+	}
+	hostname, err := os.Hostname()
+	if err == nil && hostname != "" {
+		resp, err := b.dockerDo(ctx, http.MethodGet, "/containers/"+url.PathEscape(hostname)+"/json", nil)
+		if err == nil {
+			defer resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				var info struct {
+					Mounts []struct {
+						Source      string `json:"Source"`
+						Destination string `json:"Destination"`
+					} `json:"Mounts"`
+				}
+				if json.NewDecoder(resp.Body).Decode(&info) == nil {
+					cleanCA := filepath.Clean(b.cfg.CADir)
+					for _, m := range info.Mounts {
+						if filepath.Clean(m.Destination) == cleanCA && m.Source != "" {
+							b.cfg.HostCADir = m.Source
+							return m.Source
+						}
+					}
+				}
+			}
+		}
+	}
+	return filepath.Join(filepath.Dir(b.resolveHostAuditRoot(ctx)), "ca")
+}
+
+func (b *DockerBackend) hostCAPublicDir(ctx context.Context) string {
+	return filepath.Join(b.resolveHostCADir(ctx), "public")
+}
+
 func scopeFingerprint(domains, cidrs []string) string {
 	d := append([]string(nil), domains...)
 	c := append([]string(nil), cidrs...)
@@ -720,18 +789,32 @@ func (b *DockerBackend) ensureTaskState(ctx context.Context, tc *taskContainers,
 		if err != nil {
 			return nil, err
 		}
+		proxyEnv := []string{
+			"ARTEX_TASK_ID=" + taskID,
+			"ARTEX_SCOPE_DOMAINS=" + strings.Join(scopeDomains, ","),
+			"ARTEX_SCOPE_CIDRS=" + strings.Join(scopeCIDRs, ","),
+			fmt.Sprintf("ARTEX_PROXY_PORT=%d", DefaultProxyPort),
+			fmt.Sprintf("ARTEX_SOCKS_PORT=%d", DefaultSocksPort),
+			"ARTEX_EGRESS_LOG_PATH=/audit/egress.jsonl",
+			"ARTEX_NEVER_CIDRS=" + never,
+		}
+		proxyBinds := []string{b.hostAuditDir(ctx, taskID) + ":/audit:rw"}
+		// Local traffic-recorder (sandbox/record.go): best-effort, closes the
+		// upstream gap where worker-container traffic never reaches ARTEX's
+		// own evidence pipeline (issues #919/#946). A CA failure only
+		// disables recording for this task; it never blocks task start.
+		if b.ensureRecordingCA() == nil {
+			proxyEnv = append(proxyEnv,
+				"ARTEX_RECORD_CA_CERT=/ca/ca.pem",
+				"ARTEX_RECORD_CA_KEY=/ca/ca-key.pem",
+				"ARTEX_RECORD_LOG_PATH=/audit/traffic.jsonl",
+			)
+			proxyBinds = append(proxyBinds, b.resolveHostCADir(ctx)+":/ca:ro")
+		}
 		proxySpec := map[string]any{
 			"Image": b.cfg.ProxyImage,
 			"User":  fmt.Sprintf("%d:%d", WorkerUID, WorkerGID),
-			"Env": []string{
-				"ARTEX_TASK_ID=" + taskID,
-				"ARTEX_SCOPE_DOMAINS=" + strings.Join(scopeDomains, ","),
-				"ARTEX_SCOPE_CIDRS=" + strings.Join(scopeCIDRs, ","),
-				fmt.Sprintf("ARTEX_PROXY_PORT=%d", DefaultProxyPort),
-				fmt.Sprintf("ARTEX_SOCKS_PORT=%d", DefaultSocksPort),
-				"ARTEX_EGRESS_LOG_PATH=/audit/egress.jsonl",
-				"ARTEX_NEVER_CIDRS=" + never,
-			},
+			"Env":   proxyEnv,
 			"Labels": map[string]string{
 				LabelTask:      taskID,
 				LabelComponent: ComponentProxy,
@@ -745,7 +828,7 @@ func (b *DockerBackend) ensureTaskState(ctx context.Context, tc *taskContainers,
 				"Memory":         int64(256 << 20),
 				"NanoCpus":       int64(500_000_000),
 				"NetworkMode":    netName,
-				"Binds":          []string{b.hostAuditDir(ctx, taskID) + ":/audit:rw"},
+				"Binds":          proxyBinds,
 			},
 		}
 		// Omit "Dns" when unset so the serialized spec stays byte-identical
@@ -781,12 +864,28 @@ func (b *DockerBackend) ensureTaskState(ctx context.Context, tc *taskContainers,
 		b.removeContainer(ctx, workerName)
 		proxyURL := fmt.Sprintf("http://%s:%d", proxyName, DefaultProxyPort)
 		socksURL := fmt.Sprintf("socks5h://%s:%d", proxyName, DefaultSocksPort)
+		workerBinds := []string{b.hostTaskDir(ctx, taskID) + ":/workspace:rw"}
+		workerExtraEnv := []string{}
+		// Trust the local traffic-recorder CA (public cert only, never the
+		// key) so MITM'd evidence capture by the egress proxy (see
+		// ensureRecordingCA / proxyBinds above) doesn't trip TLS verification
+		// in curl/python-requests/node/git run from Bash.
+		if b.caErr == nil {
+			workerBinds = append(workerBinds, b.hostCAPublicDir(ctx)+":/ca:ro")
+			workerExtraEnv = []string{
+				"CURL_CA_BUNDLE=/ca/ca.pem",
+				"SSL_CERT_FILE=/ca/ca.pem",
+				"REQUESTS_CA_BUNDLE=/ca/ca.pem",
+				"NODE_EXTRA_CA_CERTS=/ca/ca.pem",
+				"GIT_SSL_CAINFO=/ca/ca.pem",
+			}
+		}
 		workerSpec := map[string]any{
 			"Image":      b.cfg.WorkerImage,
 			"Cmd":        []string{"/usr/local/bin/artex-exec-wrap", "--init"},
 			"User":       fmt.Sprintf("%d:%d", WorkerUID, WorkerGID),
 			"WorkingDir": "/workspace",
-			"Env": []string{
+			"Env": append([]string{
 				"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
 				"HOME=/home/exec",
 				"LANG=C.UTF-8",
@@ -802,7 +901,7 @@ func (b *DockerBackend) ensureTaskState(ctx context.Context, tc *taskContainers,
 				"https_proxy=" + proxyURL,
 				"all_proxy=" + socksURL,
 				"no_proxy=localhost,127.0.0.1",
-			},
+			}, workerExtraEnv...),
 			"Labels": map[string]string{
 				LabelTask:      taskID,
 				LabelComponent: ComponentWorker,
@@ -825,7 +924,7 @@ func (b *DockerBackend) ensureTaskState(ctx context.Context, tc *taskContainers,
 					WorkerPycachePrefix + "/tmp":       fmt.Sprintf("rw,noexec,nosuid,size=64m,uid=%d,gid=%d,mode=0700", WorkerUID, WorkerGID),
 					WorkerPycachePrefix + "/home/exec": fmt.Sprintf("rw,noexec,nosuid,size=64m,uid=%d,gid=%d,mode=0700", WorkerUID, WorkerGID),
 				},
-				"Binds":       []string{b.hostTaskDir(ctx, taskID) + ":/workspace:rw"},
+				"Binds":       workerBinds,
 				"NetworkMode": netName,
 			},
 		}

@@ -706,6 +706,23 @@ func (t *Traffic) record(f *mproxy.Flow) {
 	t.recordViews(flowRequestView(f.Request), flowResponseView(f.Response), nil)
 }
 
+// RecordedExchange is what an external importer (traffic/import_jsonl.go)
+// needs from a worker-mitm JSONL line to record it as a normal exchange,
+// without reaching into the package-private requestView/responseView types.
+type RecordedExchange struct {
+	Method         string
+	URL            *url.URL
+	RequestHeader  http.Header
+	RequestBody    []byte
+	RawHost        string
+	Status         int
+	ResponseHeader http.Header
+	ResponseBody   []byte
+	// At is when the exchange actually happened (the JSONL entry's own "ts"),
+	// not when it was imported, so Traffic UI ordering/filters reflect reality.
+	At time.Time
+}
+
 // requestView is the request an exchange records: what the client sent, which
 // is not the flow's request once a rule rewrote it.
 type requestView struct {
@@ -750,12 +767,45 @@ const unavailableMarker = "[original request unavailable]\n"
 // the background indexer (fts_queue.go). A failure rolls everything back, so
 // there is never a rewritten exchange without its trace.
 func (t *Traffic) recordViews(rq requestView, rs responseView, lines []rewrite.TraceLine) {
-	if job := t.writeViews(rq, rs, lines); job != nil {
+	if job := t.writeViewsAt(rq, rs, lines, time.Now()); job != nil {
 		t.ftsq.add(*job)
 	}
 }
 
+// ImportRecordedExchange records an exchange captured outside this process's
+// own :8788 proxy — currently, worker-mitm JSONL entries from a per-task
+// egress-audit/<id>/traffic.jsonl (see traffic/import_jsonl.go and
+// sandbox.TrafficRecorder) — through the exact same storage path a live
+// capture uses: exchange row, body spill/blob store, full-text index. This
+// is the missing other half of a known upstream gap (worker traffic never
+// transits the panel's own recording proxy in the containerized sandbox
+// topology, github.com/Autumn-27/artex#919): TrafficRecorder already records
+// that traffic same-hop to flat JSONL, but nothing read it back into the
+// index an operator or agent actually sees (Traffic page, finding evidence
+// binder) until this existed.
+func (t *Traffic) ImportRecordedExchange(e RecordedExchange) {
+	rq := requestView{method: e.Method, url: e.URL, proto: "HTTP/1.1", header: e.RequestHeader, rawHost: e.RawHost, body: e.RequestBody}
+	rs := responseView{status: e.Status, header: e.ResponseHeader, body: e.ResponseBody}
+	at := e.At
+	if at.IsZero() {
+		at = time.Now()
+	}
+	if job := t.writeViewsAt(rq, rs, nil, at); job != nil {
+		t.ftsq.add(*job)
+	}
+}
+
+// writeViews keeps its original name and signature for the existing
+// white-box test suite; it timestamps at the moment it runs, same as always.
+// writeViewsAt is the same write path with the timestamp (and so the
+// generated exchange id, which embeds it) taken from the caller instead of
+// time.Now(), used by ImportRecordedExchange to backdate an import to when
+// the traffic actually happened.
 func (t *Traffic) writeViews(rq requestView, rs responseView, lines []rewrite.TraceLine) *ftsJob {
+	return t.writeViewsAt(rq, rs, lines, time.Now())
+}
+
+func (t *Traffic) writeViewsAt(rq requestView, rs responseView, lines []rewrite.TraceLine, now time.Time) *ftsJob {
 	// Decoding a compressed body is CPU work on up to maxIndexBody bytes each;
 	// it runs before the write lock so concurrent records do not wait on it.
 	reqIdx, reqDecoded := indexBody(rq.header, rq.body)
@@ -772,7 +822,6 @@ func (t *Traffic) writeViews(rq requestView, rs responseView, lines []rewrite.Tr
 		uri = rq.url.RequestURI()
 	}
 	method := rq.method
-	now := time.Now()
 	id := t.newExchangeID(now)
 
 	ct := rs.header.Get("Content-Type")

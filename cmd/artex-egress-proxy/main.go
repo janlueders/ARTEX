@@ -52,6 +52,20 @@ func main() {
 	}
 	proxy := sandbox.NewEgressProxy(policy)
 
+	if caCert, caKey := strings.TrimSpace(os.Getenv("ARTEX_RECORD_CA_CERT")), strings.TrimSpace(os.Getenv("ARTEX_RECORD_CA_KEY")); caCert != "" && caKey != "" {
+		recLog := strings.TrimSpace(os.Getenv("ARTEX_RECORD_LOG_PATH"))
+		if recLog == "" {
+			recLog = "/audit/traffic.jsonl"
+		}
+		rec, err := sandbox.LoadTrafficRecorder(caCert, caKey, recLog)
+		if err != nil {
+			log.Printf("[egress-proxy] traffic recorder disabled: %v", err)
+		} else {
+			proxy.Recorder = rec
+			log.Printf("[egress-proxy] traffic recorder enabled -> %s", recLog)
+		}
+	}
+
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 

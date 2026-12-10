@@ -320,6 +320,10 @@ type Manager struct {
 	// value, the active pool entry and what is applied all come from the same
 	// write. Never held with mu by the caller: apply takes mu itself.
 	globalProxyMu sync.Mutex
+	// jsonlImportStop stops the worker-mitm JSONL importer background loop
+	// (traffic_jsonl_import.go), nil when traffic capture is off or there is
+	// no traffic index to import into. Closed once, in Close.
+	jsonlImportStop chan struct{}
 }
 
 // Settings keys the UI toggles at runtime.
@@ -615,6 +619,9 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 	// Reconcile the seeded browser MCP with the persisted capture state, so a
 	// restart with capture already on keeps Playwright routed through the proxy.
 	m.syncBrowserMCPProxy()
+	if m.trafficOn {
+		m.startJSONLTrafficImporter()
+	}
 	return m, nil
 }
 
@@ -1139,6 +1146,9 @@ func (m *Manager) UpdateProxyPoolEntry(id int64, edit pgdb.ProxyPoolEdit) (pgdb.
 func (m *Manager) Close() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.jsonlImportStop != nil {
+		close(m.jsonlImportStop)
+	}
 	if m.traffic != nil {
 		m.traffic.Close()
 	}

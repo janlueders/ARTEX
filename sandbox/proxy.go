@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/netip"
@@ -23,6 +24,11 @@ type EgressProxy struct {
 	httpServer *http.Server
 	httpLn     net.Listener
 	socksLn    net.Listener
+
+	// Recorder, when non-nil, MITMs CONNECT tunnels to log the plaintext
+	// HTTP exchange as evidence (see sandbox/record.go). nil preserves the
+	// original raw byte-relay behavior unchanged.
+	Recorder *TrafficRecorder
 }
 
 // NewEgressProxy creates an EgressProxy bound to Policy.
@@ -83,7 +89,16 @@ func (p *EgressProxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 	defer clientConn.Close()
 
 	_, _ = io.WriteString(clientConn, "HTTP/1.1 200 Connection Established\r\n\r\n")
-	n := relayBidirectional(clientConn, buf, up)
+
+	var n int64
+	if p.Recorder != nil && buf.Reader.Buffered() == 0 {
+		n, err = p.Recorder.MITMConnect(clientConn, host, up)
+		if err != nil {
+			log.Printf("[egress-proxy] record: %v (closing tunnel, fail-closed)", err)
+		}
+	} else {
+		n = relayBidirectional(clientConn, buf, up)
+	}
 	p.Policy.logDecision(host, port, addr.String(), "https-connect", "allow", n)
 }
 
