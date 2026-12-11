@@ -2901,5 +2901,12 @@
   "Off: approvals of this task wait for an operator.": "Désactivé : les approbations de cette tâche attendent un opérateur.",
   "Turbo mode accepts approvals automatically for {count} unfinished tasks. Block rules and other network controls still apply.": "Le mode Turbo accepte automatiquement les approbations pour {count} tâches inachevées. Les règles de blocage et les autres contrôles réseau s'appliquent toujours.",
   "Turbo": "Turbo",
-  "Format JSON": "Formater le JSON"
+  "Format JSON": "Formater le JSON",
+  "Empty file": "Fichier vide",
+  "{rows} rows · {cols} columns": "{rows} lignes · {cols} colonnes",
+  "Showing first {shown} rows. Switch to Raw or download to see all rows.": "Affichage des {shown} premières lignes. Passez en Brut ou téléchargez pour voir toutes les lignes.",
+  "No readable text found in this document.": "Aucun texte lisible trouvé dans ce document.",
+  "Legacy Office file · extracted readable text. Download for full formatting.": "Fichier Office hérité · texte lisible extrait. Téléchargez pour le formatage complet.",
+  "This document could not be displayed.": "Impossible d'afficher ce document.",
+  "Slide {num}": "Diapositive {num}"
 }

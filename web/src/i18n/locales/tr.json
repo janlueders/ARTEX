@@ -2901,5 +2901,12 @@
   "Off: approvals of this task wait for an operator.": "Kapalı: bu görevin onayları bir operatörü bekler.",
   "Turbo mode accepts approvals automatically for {count} unfinished tasks. Block rules and other network controls still apply.": "Turbo modu {count} tamamlanmamış görev için onayları otomatik olarak kabul ediyor. Engelleme kuralları ve diğer ağ denetimleri geçerliliğini korur.",
   "Turbo": "Turbo",
-  "Format JSON": "JSON biçimlendir"
+  "Format JSON": "JSON biçimlendir",
+  "Empty file": "Boş dosya",
+  "{rows} rows · {cols} columns": "{rows} satır · {cols} sütun",
+  "Showing first {shown} rows. Switch to Raw or download to see all rows.": "İlk {shown} satır gösteriliyor. Tüm satırları görmek için Ham görünüme geçin veya indirin.",
+  "No readable text found in this document.": "Bu belgede okunabilir metin bulunamadı.",
+  "Legacy Office file · extracted readable text. Download for full formatting.": "Eski Office dosyası · okunabilir metin çıkarıldı. Tam biçimlendirme için indirin.",
+  "This document could not be displayed.": "Bu belge görüntülenemedi.",
+  "Slide {num}": "Slayt {num}"
 }
