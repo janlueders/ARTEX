@@ -1,5 +1,6 @@
 import {
   Activity,
+  Atom,
   Ban,
   BellRing,
   Bot,
@@ -104,6 +105,7 @@ export const sidebarItems: NavGroup[] = [
     label: t("AI & Tools"),
     items: [
       { id: "llm", title: t("LLM"), url: "/system/llm", icon: Brain },
+      { id: "qai", title: t("QUARTEX"), url: "/system/qai", icon: Atom, badge: "new" },
       { id: "agents", title: t("Agent"), url: "/system/agents", icon: Bot },
       { id: "skills", title: t("Skill"), url: "/system/skills", icon: Sparkles },
       { id: "tools", title: t("Tools"), url: "/system/tools", icon: Wrench },
