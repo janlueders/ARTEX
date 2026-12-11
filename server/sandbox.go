@@ -94,6 +94,8 @@ func (s *Server) releaseTaskSandbox(ctx context.Context, taskID string) error {
 		return fmt.Errorf("release task %s sandbox: %w", taskID, err)
 	}
 	return nil
+}
+
 func (s *Server) isTaskChatBusy(taskID string) bool {
 	if s == nil {
 		return false
