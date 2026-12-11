@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -221,8 +222,8 @@ func TestEngineTaskSandboxRefreshesApprovedRootDomainMidRun(t *testing.T) {
 	if _, err := agent.ExecInSandbox(ctx, []string{"curl", "https://xxx.com"}, "", 5000, nil); err != nil {
 		t.Fatalf("ExecInSandbox before approval: %v", err)
 	}
-	if len(stub.execs) != 1 || len(stub.execs[0].ScopeDomains) != 0 {
-		t.Fatalf("expected empty ScopeDomains before approval, got %+v", stub.execs[0].ScopeDomains)
+	if len(stub.execs) != 1 || slices.Contains(stub.execs[0].ScopeDomains, "xxx.com") {
+		t.Fatalf("expected xxx.com absent from ScopeDomains before approval, got %+v", stub.execs[0].ScopeDomains)
 	}
 	if res, err := wf.Call(ctx, wfInput, &actool.ToolContext{}); err != nil || !res.IsError || !strings.Contains(res.Flatten(), "not in task scope") {
 		t.Fatalf("WebFetch before approval: res=%+v err=%v", res, err)
@@ -243,7 +244,7 @@ func TestEngineTaskSandboxRefreshesApprovedRootDomainMidRun(t *testing.T) {
 	if _, err := agent.ExecInSandbox(ctx, []string{"curl", "https://xxx.com"}, "", 5000, nil); err != nil {
 		t.Fatalf("ExecInSandbox after approval: %v", err)
 	}
-	if len(stub.execs) != 2 || len(stub.execs[1].ScopeDomains) != 1 || stub.execs[1].ScopeDomains[0] != "xxx.com" {
+	if len(stub.execs) != 2 || !slices.Contains(stub.execs[1].ScopeDomains, "xxx.com") {
 		t.Fatalf("ExecInSandbox did not pick up newly approved root_domain xxx.com: got %+v", stub.execs[1].ScopeDomains)
 	}
 
@@ -278,7 +279,7 @@ func TestEngineTaskSandboxRefreshesApprovedRootDomainMidRun(t *testing.T) {
 	if _, err := agent.ExecInSandbox(ctx, []string{"curl", "https://xxx.com"}, "", 5000, nil); err != nil {
 		t.Fatalf("ExecInSandbox after revocation: %v", err)
 	}
-	if len(stub.execs) != 3 || len(stub.execs[2].ScopeDomains) != 0 {
+	if len(stub.execs) != 3 || slices.Contains(stub.execs[2].ScopeDomains, "xxx.com") {
 		t.Fatalf("ExecInSandbox retained revoked domain: %+v", stub.execs[2].ScopeDomains)
 	}
 	if res, err := wf.Call(ctx, wfInput, &actool.ToolContext{}); err != nil || !res.IsError || !strings.Contains(res.Flatten(), "not in task scope") {

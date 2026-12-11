@@ -451,6 +451,18 @@ func taskSandboxRunInfoChecked(pg *db.DB, dataDir, taskID string) (agent.Sandbox
 	} else {
 		errs = append(errs, fmt.Errorf("task_intercept_rules: %w", err))
 	}
+	// Global egress allowlist (operator setting, applies to EVERY task): dev/doc/
+	// tooling domains the agent may always reach — GitHub, package registries,
+	// documentation, a DoH resolver, certificate-transparency — merged on top of
+	// this task's own scope. These are reference sources, not attack targets, so
+	// they need no per-task operator approval.
+	gdoms, gcidrs := splitEgressAllow(globalEgressAllowList(pg))
+	for _, d := range gdoms {
+		addDom(d)
+	}
+	for _, c := range gcidrs {
+		addCIDR(c)
+	}
 	// Block rules constrain sandbox egress too. The gate unions the global table
 	// (all rows are blocks) with the task's block rows; reading only the task
 	// table here left a globally blocked host reachable by worker Bash (#802).
