@@ -197,6 +197,19 @@ func (s *AssetStore) AddAgentScope(taskID int64, kind, value, reason, source str
 	return s.addScopeInternal(taskID, kind, value, reason, source, false)
 }
 
+// singleHostCIDR reports whether v is a single-host prefix (/32 for IPv4 or
+// /128 for IPv6): one address written in CIDR form. Such an entry is treated as
+// kind "ip" so an operator approving an auto-discovered host promotes that row
+// instead of creating a duplicate "cidr" row.
+func singleHostCIDR(v string) bool {
+	ip, ipnet, err := net.ParseCIDR(v)
+	if err != nil {
+		return false
+	}
+	ones, bits := ipnet.Mask.Size()
+	return ones == bits && ip.Equal(ipnet.IP)
+}
+
 func (s *AssetStore) addScopeInternal(taskID int64, kind, value, reason, source string, approvedByOperator bool) (TaskScope, error) {
 	if source == "" {
 		source = "agent"
