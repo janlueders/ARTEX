@@ -69,3 +69,36 @@ func TestConfigFromOpenAIEmptyBaseURLKeepsPublicDefault(t *testing.T) {
 		t.Fatalf("model=%q, want the custom model preserved", c.Model)
 	}
 }
+
+// TestOpenAIDefaultModel: with no model set, the openai (Chat Completions)
+// format defaults to a model OpenAI still serves. OpenAI's /v1/models dates
+// gpt-4o for shutdown on 2027-01-14; its listed replacement is gpt-6-luna.
+// An explicitly chosen model is kept as is.
+func TestOpenAIDefaultModel(t *testing.T) {
+	const want = "gpt-6-luna"
+	if c := ConfigFrom("openai", "", "", "sk-x", ""); c.Model != want {
+		t.Fatalf("ConfigFrom default model=%q, want %q", c.Model, want)
+	}
+	if c := ConfigFrom("openai", " gpt-4o ", "", "sk-x", ""); c.Model != "gpt-4o" {
+		t.Fatalf("ConfigFrom explicit model=%q, want gpt-4o kept", c.Model)
+	}
+
+	t.Setenv("ARTEX_LLM_PROVIDER", "openai")
+	t.Setenv("OPENAI_API_KEY", "sk-oai")
+	t.Setenv("ARTEX_LLM_BASE_URL", "")
+	t.Setenv("ARTEX_LLM_MODEL", "")
+	if c, ok := FromEnv(); !ok || c.Model != want {
+		t.Fatalf("FromEnv default model=%q ok=%v, want %q", c.Model, ok, want)
+	}
+
+	t.Setenv("ARTEX_LLM_PROVIDER", "")
+	t.Setenv("ANTHROPIC_API_KEY", "")
+	if c, ok := FromEnv(); !ok || c.Format != llm.FormatOpenAI || c.Model != want {
+		t.Fatalf("FromEnv inferred provider=%v model=%q ok=%v, want FormatOpenAI / %q", c.Format, c.Model, ok, want)
+	}
+
+	t.Setenv("ARTEX_LLM_MODEL", "gpt-4o")
+	if c, ok := FromEnv(); !ok || c.Model != "gpt-4o" {
+		t.Fatalf("FromEnv explicit model=%q ok=%v, want gpt-4o kept", c.Model, ok)
+	}
+}
