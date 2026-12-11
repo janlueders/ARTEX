@@ -256,6 +256,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	s.engine.SetKillSwitchConfig(dataDir, s.execPriv)
 	s.engine.SetSandbox(s.sandboxClient, s.sandboxMode, dataDir)
 	s.engine.SetSandboxBusyCheck(s.isTaskChatBusy)
+	m.SetTerminalHook(s.releaseFinishedTaskSandbox)
 	if s.sandboxMode != "" {
 		agent.SetSandboxExecutor(&agent.SandboxExecutor{
 			Mode:          s.sandboxMode,
@@ -439,6 +440,10 @@ func (s *Server) restoreTaskRuntimes() {
 		// loop — inactive tasks also get wrapped up on time after a restart (an already-passed deadline runs the wrap-up sequence immediately).
 		if !isTerminalStatus(lifecycle.Status) {
 			s.engine.startDeadlineCoordinator(s.ctx, t)
+		} else {
+			// A task that ended before this release existed, or while the
+			// panel was down, may still have a worker the runner adopted.
+			s.releaseFinishedTaskSandbox(t.ID)
 		}
 	}
 	// Restore every task that had already been admitted before shutdown. Starting
