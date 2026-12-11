@@ -54,6 +54,7 @@ services:
     networks:
       - default
       - runner-net
+      - llm-net
     environment:
       # Parts, not a pasted URL. PostgresDSN percent-encodes the password, so a
       # value with / ? % @ : or a space still connects. ARTEX_PG_DSN, when set,
@@ -126,8 +127,8 @@ services:
       # fixed so every deployment dials the same socket from inside the runner.
       - ${ARTEX_DOCKER_SOCK:-/var/run/docker.sock}:/var/run/docker.sock
       - ./data/tasks:/app/data/tasks
-      - ./data/egress-audit:/app/data/egress-audit
       - ./data/ca:/app/data/ca
+      - ./data/egress-audit:/app/data/egress-audit
     environment:
       DOCKER_SOCK: /var/run/docker.sock
       ARTEX_RUNNER_TOKEN: ${ARTEX_RUNNER_TOKEN:?Please set ARTEX_RUNNER_TOKEN in .env}
@@ -168,6 +169,9 @@ networks:
   egress-net:
     name: ${ARTEX_EGRESS_NET:-egress-net}
     driver: bridge
+  llm-net:
+    external: true
+    name: decepticon_decepticon-net
 
 volumes:
   pgdata:

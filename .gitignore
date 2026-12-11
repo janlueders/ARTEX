@@ -72,3 +72,7 @@ posture-runs/
 
 # benchmark runner output (one dir per run)
 benchmark-results/
+
+# large public wordlist, fetched at build/setup time instead of versioned
+# (134MB; would hard-fail a GitHub push and bloats repo history forever)
+wordlists/passwords/rockyou.txt

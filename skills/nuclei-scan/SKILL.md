@@ -1,6 +1,7 @@
 ---
 name: nuclei-scan
 description: "Invoke this skill to run nuclei template scans on an authorized, in-scope target and turn the matches into evidence-backed facts: template detection of known CVEs, misconfigurations, exposures, default credentials and tech fingerprints, gated by program policy and severity, routed through the recording proxy, and ingested with ingest_scan_output (nuclei-jsonl) so the raw output never enters context. A nuclei match is a lead, not a finding until it is independently reproduced and bound to captured traffic."
+mcps: ScopeSentry
 ---
 
 # nuclei-scan: template detection under program-policy gates

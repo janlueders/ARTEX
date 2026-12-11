@@ -36,11 +36,42 @@ COPY cmd/artex-nmap/ ./cmd/artex-nmap/
 RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" -o /out/artex-exec-wrap ./cmd/artex-exec-wrap \
  && CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" -o /out/artex-nmap ./cmd/artex-nmap
 
+# nuclei + nuclei-templates (nuclei-scan skill, already documented in
+# skills/nuclei-scan/ but never actually wired into this image before now).
+# Templates pinned via the GitHub source tarball of the matching release tag
+# (nuclei-templates ships no custom release asset, only the auto-generated
+# source archive).
+ARG NUCLEI_TEMPLATES_VERSION=10.5.4
+RUN GOBIN=/out GOOS=${TARGETOS} GOARCH=${TARGETARCH} go install github.com/projectdiscovery/nuclei/v3/cmd/nuclei@v3.11.1
+RUN set -eux; \
+    command -v curl >/dev/null || (apt-get update && apt-get install -y --no-install-recommends curl ca-certificates); \
+    mkdir -p /out/nuclei-templates; \
+    curl -fsSL "https://api.github.com/repos/projectdiscovery/nuclei-templates/tarball/v${NUCLEI_TEMPLATES_VERSION}" \
+      -o /tmp/nuclei-templates.tgz; \
+    tar -xzf /tmp/nuclei-templates.tgz -C /out/nuclei-templates --strip-components=1; \
+    rm -f /tmp/nuclei-templates.tgz
+
+# trivy (infra-audit skill): `go install` fails outside its own repo clone
+# (its go.mod relies on replace directives go-install can't apply), so use
+# the project's own pinned release tarball instead.
+ARG TRIVY_VERSION=0.77.0
+RUN set -eux; \
+    command -v curl >/dev/null || (apt-get update && apt-get install -y --no-install-recommends curl ca-certificates); \
+    case "${TARGETARCH}" in \
+      amd64) TRIVY_ARCH=64bit ;; \
+      arm64) TRIVY_ARCH=ARM64 ;; \
+      *) echo "unsupported TARGETARCH ${TARGETARCH}" >&2; exit 1 ;; \
+    esac; \
+    curl -fsSL -o /tmp/trivy.tgz \
+      "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-${TRIVY_ARCH}.tar.gz"; \
+    tar -xzf /tmp/trivy.tgz -C /out trivy; \
+    rm -f /tmp/trivy.tgz
+
 FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
 RUN set -eux; \
     apt-get update; \
     apt-get install -y --no-install-recommends \
-      bash ca-certificates curl dnsutils git iputils-ping jq netcat-openbsd \
+      bash ca-certificates curl dnsutils git hashcat iputils-ping john jq netcat-openbsd \
       nmap openssh-client perl python3 procps tmux; \
     rm -rf /var/lib/apt/lists/*; \
     groupadd -g 10001 exec; \
@@ -63,9 +94,15 @@ RUN chmod 0755 /usr/local/bin/artex-exec-wrap
 COPY --from=wrap-build /out/artex-nmap /usr/local/bin/nmap
 RUN chmod 0755 /usr/local/bin/nmap
 
-# Bundled ffuf binary + wordlists: the agent runs in this image, not in the panel.
+# ffuf (web-fuzz skill), trivy (infra-audit skill) and nuclei (nuclei-scan
+# skill): see the wrap-build stage above for the pinned versions. Wordlists
+# below: the agent runs in this image, not in the panel.
 COPY --from=wrap-build /out/ffuf /usr/local/bin/ffuf
-RUN chmod 0755 /usr/local/bin/ffuf
+COPY --from=wrap-build /out/trivy /usr/local/bin/trivy
+COPY --from=wrap-build /out/nuclei /usr/local/bin/nuclei
+COPY --from=wrap-build /out/nuclei-templates /opt/nuclei-templates
+RUN chmod 0755 /usr/local/bin/ffuf /usr/local/bin/trivy /usr/local/bin/nuclei && \
+    chmod -R a+rX /opt/nuclei-templates
 COPY wordlists/ /opt/wordlists/
 RUN chmod -R a+rX /opt/wordlists
 
@@ -75,5 +112,6 @@ ENV HOME=/home/exec \
     LANG=C.UTF-8 \
     TERM=xterm \
     WORDLISTS_DIR=/opt/wordlists \
-    FFUF_WORDLISTS_DIR=/opt/wordlists
+    FFUF_WORDLISTS_DIR=/opt/wordlists \
+    NUCLEI_TEMPLATES_DIR=/opt/nuclei-templates
 CMD ["sleep", "infinity"]
