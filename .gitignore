@@ -78,3 +78,10 @@ benchmark-results/
 # large public wordlist, fetched at build/setup time instead of versioned
 # (134MB; would hard-fail a GitHub push and bloats repo history forever)
 wordlists/passwords/rockyou.txt
+
+# local dev scratch (sdd workspace, build logs, local login note)
+.superpowers/
+build_log.txt
+build_log_w3.txt
+unit_refusal.log
+LOGIN.txt

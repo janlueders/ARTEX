@@ -356,6 +356,7 @@ const (
 	// when on, the four agent kinds wired into the platform (planner/worker/main
 	// agent/chat) have context compaction taken over by noa, replacing the built-in compaction. Read once per run; toggling affects only runs started afterwards.
 	settingNoaCompaction = "noa_compaction"
+	settingGoalOracle   = "goal_oracle"
 	// Target noise profile (off|quiet|balanced|aggressive). When stored it wins over
 	// ARTEX_NOISE_PROFILE, which stays the fallback; applied at startup and on PUT.
 	settingNoiseProfile = "noise_profile"
@@ -580,6 +581,12 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 					log.Printf("[traffic/transparent] opt-in transparent TCP listener on %s (Linux IPv4 SO_ORIGINAL_DST)", bound)
 				}
 			}
+			// In sandbox required mode WebFetch and the http tools dial this
+			// proxy while capture is on: the sandbox dialer opens this exact
+			// address as a proxy hop instead of checking it as a target, and
+			// pins the connection so the proxy's own dial of the target is
+			// made by the task egress policy.
+			agent.SetSandboxRecordingProxy(tr.ProxyAddr(), tr.PinUpstream)
 			go func() {
 				log.Printf("[traffic] recording proxy on %s (set HTTP_PROXY=%s + trust _ca CA)", proxyAddr, tr.ProxyAddr())
 				if err := tr.Start(); err != nil {
@@ -692,6 +699,21 @@ func (m *Manager) NoaCompactionEnabled() bool {
 // the resolver reads it per run, so no rebuild is needed.
 func (m *Manager) SetNoaCompaction(on bool) error {
 	return m.pg.SetBool(settingNoaCompaction, on)
+}
+
+// GoalOracleEnabled reports whether the goal-met Reason-pass oracle confirms
+// completion verdicts (ON by default; settings.goal_oracle). Read per verdict,
+// so a toggle takes effect on the next completion without rebuild.
+func (m *Manager) GoalOracleEnabled() bool {
+	if m.pg == nil {
+		return true // no DB: keep the onda-3.1 default posture
+	}
+	return m.pg.GetBool(settingGoalOracle, true)
+}
+
+// SetGoalOracle persists the oracle toggle (effective on the next verdict).
+func (m *Manager) SetGoalOracle(on bool) error {
+	return m.pg.SetBool(settingGoalOracle, on)
 }
 
 // LLMPoolEnabled reports whether LLM failover ("round-robin") is on (off by default;
@@ -1016,6 +1038,16 @@ func (m *Manager) ProxyCACert() string {
 		return ""
 	}
 	return m.traffic.CACertPath()
+}
+
+// ProxyCaptureToken is the recording proxy's capture token while traffic
+// capture is on, "" while it is off: the secret a sandbox egress proxy
+// presents to open the capture chain (traffic.CaptureMarkerUser).
+func (m *Manager) ProxyCaptureToken() string {
+	if m.traffic == nil || !m.TrafficEnabled() {
+		return ""
+	}
+	return m.traffic.CaptureToken()
 }
 
 // globalProxyReader is the slice of *db.DB needed to load global_proxy at

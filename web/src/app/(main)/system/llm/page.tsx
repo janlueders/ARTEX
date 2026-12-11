@@ -402,6 +402,8 @@ function ProfileSheet({
     createProfileSheetState(profileFormOf(null), ""),
   );
   const { form, keyHint } = state;
+  // Memory-only: credentials are never persisted to browser storage.
+  const draft = React.useRef<ProfileForm | null>(null);
   const {
     name,
     format,
@@ -435,11 +437,14 @@ function ProfileSheet({
   const setField = (patch: Partial<Omit<ProfileForm, "customHeaders" | "clearCustomHeaders">>) =>
     dispatch({ type: "formFieldChanged", patch });
 
-  // Every time it opens, the form is re-filled from the passed-in profile (reset to defaults when creating). Closing and reopening
-  // the drawer is a clean start, leaving no leftovers from the previous profile.
+  // Editing reloads the saved profile; creating resumes the unfinished draft.
   React.useEffect(() => {
     if (!open) return;
-    dispatch({ type: "opened", form: profileFormOf(profile), keyHint: profile?.api_key_hint ?? "" });
+    dispatch({
+      type: "opened",
+      form: profile ? profileFormOf(profile) : (draft.current ?? profileFormOf(null)),
+      keyHint: profile?.api_key_hint ?? "",
+    });
   }, [open, profile]);
 
   const profileId = profile ? Number(profile.id) : undefined;
@@ -533,9 +538,10 @@ function ProfileSheet({
   const saveRequest = useMutation({
     mutationFn: api.saveLLMProfile,
     onSuccess: ({ id }, saved) => {
-      if (isNew)
+      if (isNew) {
         toast.success(t('Created: {name} (use "Set as active" on its card to enable it)', { name: saved.name }));
-      else
+        draft.current = null;
+      } else
         toast.success(
           profile?.is_default ? t("Saved; the active profile takes effect immediately, no restart needed") : t("Saved"),
         );
@@ -613,7 +619,13 @@ function ProfileSheet({
   }
 
   return (
-    <Sheet open={open} onOpenChange={onOpenChange}>
+    <Sheet
+      open={open}
+      onOpenChange={(next) => {
+        if (!next && isNew) draft.current = form;
+        onOpenChange(next);
+      }}
+    >
       <SheetContent
         side="right"
         className="flex flex-col gap-0 p-0 data-[side=right]:w-full data-[side=right]:sm:max-w-xl"

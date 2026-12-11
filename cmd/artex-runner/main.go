@@ -97,6 +97,8 @@ func buildBackend() (sandbox.Backend, error) {
 			TaskDNS:           parseDNSList(os.Getenv("ARTEX_TASK_DNS")),
 			WorkerKVM:         envBool("ARTEX_WORKER_KVM"),
 			WorkerKVMGID:      envInt("ARTEX_WORKER_KVM_GID"),
+			CaptureUpstream:   strings.TrimSpace(os.Getenv(sandbox.EnvCaptureUpstream)),
+			CaptureNet:        envOr(sandbox.EnvCaptureNet, sandbox.DefaultCaptureNet),
 		}), nil
 	case sandbox.BackendKubernetes:
 		cfg, err := sandbox.KubeConfigFromEnv()

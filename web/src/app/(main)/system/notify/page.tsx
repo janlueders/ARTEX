@@ -26,6 +26,7 @@ import type { NotificationChannel, NotificationFilter, NotificationMeta } from "
 
 import {
   CHANNEL_FIELDS,
+  type ChannelForm,
   emptyForm,
   KIND_LABEL,
   parseIDs,
@@ -108,6 +109,15 @@ export default function NotifyPage() {
     void refreshQueries(queryClient, { queryKey: queryKeys.notifyChannels() });
   };
 
+  const draft = React.useRef<ChannelForm | null>(null);
+  React.useEffect(() => {
+    if (open && !editing) draft.current = form;
+  }, [open, editing, form]);
+
+  function openAdd() {
+    dispatch({ type: "newChannelOpened", form: draft.current ?? emptyForm(meta?.kinds[0]?.kind ?? "dingtalk") });
+  }
+
   // buildConfig turns form state into the channel config.
   //
   // One rule, two kinds of values:
@@ -177,6 +187,7 @@ export default function NotifyPage() {
     },
     onSuccess: (_, { id }) => {
       toast.success(id !== null ? t("Saved") : t("Channel added"));
+      if (id === null) draft.current = null;
       dispatch({ type: "editorOpenChanged", open: false });
       reload();
     },
@@ -412,9 +423,7 @@ export default function NotifyPage() {
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
             <button
               type="button"
-              onClick={() =>
-                dispatch({ type: "newChannelOpened", form: emptyForm(meta?.kinds[0]?.kind ?? "dingtalk") })
-              }
+              onClick={openAdd}
               className="text-foreground/70 border-foreground/70 hover:bg-muted/60 hover:shadow-sm flex min-h-[130px] flex-col items-center justify-center gap-2 rounded-xl border border-dashed transition"
             >
               <PlusIcon className="size-6" />

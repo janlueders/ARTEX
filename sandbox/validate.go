@@ -1,7 +1,9 @@
 package sandbox
 
 import (
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
 	"net/netip"
 	"path"
@@ -198,17 +200,12 @@ func ValidateExecRequest(req *ExecRequest) error {
 		return fmt.Errorf("%w: at most %d deny rules are allowed (got %d)", ErrBadRequest, MaxDenyRules, len(req.DenyRules))
 	}
 	for i, r := range req.DenyRules {
-		if r.Kind == "" || len(r.Kind) > MaxDenyKindBytes {
-			return fmt.Errorf("%w: deny_rules[%d] kind must be 1-%d bytes", ErrBadRequest, i, MaxDenyKindBytes)
-		}
-		if strings.TrimSpace(r.Pattern) == "" {
-			return fmt.Errorf("%w: deny_rules[%d] has an empty pattern", ErrBadRequest, i)
-		}
-		if strings.ContainsRune(r.Kind, 0) || strings.ContainsRune(r.Pattern, 0) {
-			return fmt.Errorf("%w: deny_rules[%d] contains NUL byte", ErrBadRequest, i)
-		}
-		if len(r.Pattern) > MaxDenyPatternBytes {
-			return fmt.Errorf("%w: deny_rules[%d] pattern exceeds %d bytes", ErrBadRequest, i, MaxDenyPatternBytes)
+		// Same parser the policy builds from, so a request cannot pass the door
+		// with a rule SetDeny would refuse (unknown kind, bad IP/CIDR syntax, a
+		// pattern no host name can contain). Failing here keeps that error
+		// attributed to the caller instead of surfacing as a runner failure.
+		if _, err := parseDenyRule(r); err != nil {
+			return fmt.Errorf("%w: deny_rules[%d]: %v", ErrBadRequest, i, err)
 		}
 	}
 	if len(req.DenyRules) > 0 {
@@ -235,6 +232,9 @@ func ValidateExecRequest(req *ExecRequest) error {
 		if _, err := ParseUpstreamProxy(req.EgressUpstream); err != nil {
 			return fmt.Errorf("%w: egress_upstream: %v", ErrBadRequest, err)
 		}
+	}
+	if err := validateCapture(req.Capture); err != nil {
+		return err
 	}
 	return ValidateEnv(req.Env)
 }
@@ -323,4 +323,43 @@ func canonScopeCIDR(c string) (string, bool) {
 		return "", false
 	}
 	return a.Unmap().String(), true
+}
+
+// validateCapture accepts a capture CA made only of CA certificates, so the
+// runner never writes a private key, or anything else, into a worker mount,
+// and a capture token that is safe in an environment variable and in the
+// marker's credentials.
+func validateCapture(c *ExecCapture) error {
+	if c == nil {
+		return nil
+	}
+	if c.Token == "" || len(c.Token) > MaxCaptureTokenBytes || strings.ContainsFunc(c.Token, func(r rune) bool {
+		return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-' || r == '_')
+	}) {
+		return fmt.Errorf("%w: capture token is empty or not 1 to %d characters of [A-Za-z0-9_-]", ErrBadRequest, MaxCaptureTokenBytes)
+	}
+	if len(c.CACertPEM) > MaxCaptureCAPEMBytes {
+		return fmt.Errorf("%w: capture CA exceeds %d bytes", ErrBadRequest, MaxCaptureCAPEMBytes)
+	}
+	rest := []byte(c.CACertPEM)
+	n := 0
+	for {
+		var block *pem.Block
+		block, rest = pem.Decode(rest)
+		if block == nil {
+			break
+		}
+		if block.Type != "CERTIFICATE" {
+			return fmt.Errorf("%w: capture CA holds a %q block, want certificates only", ErrBadRequest, block.Type)
+		}
+		cert, err := x509.ParseCertificate(block.Bytes)
+		if err != nil || !cert.IsCA {
+			return fmt.Errorf("%w: capture CA is not a CA certificate", ErrBadRequest)
+		}
+		n++
+	}
+	if n == 0 || strings.TrimSpace(string(rest)) != "" {
+		return fmt.Errorf("%w: capture CA is not PEM certificates", ErrBadRequest)
+	}
+	return nil
 }

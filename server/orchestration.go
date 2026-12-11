@@ -59,6 +59,7 @@ func bountyParentTaskID(scope intercept.TargetScope, ok bool) (int64, bool, erro
 //nolint:unused // used as the hostTools provider in wireAgentAugment
 func (s *Server) hostTools() ([]actool.CoreTool, map[string][]string) {
 	tools := append(s.m.HostTools(), s.orchestrationTools()...)
+	tools = append(tools, s.dnslogTool())
 	tools = append(tools, s.findingRetestTools()...)
 	tools = append(tools, s.platformTools()...) // platform operation tools (create/edit skills/tools/MCP, for Auto)
 	if s.qai != nil {
@@ -311,7 +312,7 @@ func (s *Server) toolSpawnTask() actool.CoreTool {
 				LLMProfileID         json.RawMessage `json:"llm_profile_id"`
 				TimeoutSeconds       int             `json:"timeout_seconds"`
 				PlanHeartbeatSeconds int             `json:"plan_heartbeat_seconds"`
-				SeedFirstIntent      bool            `json:"seed_first_intent"`
+				SeedFirstIntent      *bool           `json:"seed_first_intent"`
 			}
 			_ = json.Unmarshal(in, &a)
 			if strings.TrimSpace(a.Description) == "" {
@@ -464,8 +465,9 @@ func (s *Server) toolSpawnTask() actool.CoreTool {
 			}
 			// Shared post-create flow: HTTP task creation (server.go createTask) reuses this same launchTask:
 			// seed + a visibly-in-background goal decomposition (round 0 / LLM steps / per-goal) + engine.Run.
-			// seed_first_intent defaults to false (the standard plan-then-execute flow); simple tasks may enable it to issue one work test directly.
-			s.launchTask(t, a.Description+" "+a.Goal, a.SeedFirstIntent)
+			// seed_first_intent defaults to ON since onda 3.1 (resolveSeedFirstFlag): omitted ⇒ bounded
+			// direct-solve attempt first; pass false for the classic plan-then-execute flow.
+			s.launchTask(t, a.Description+" "+a.Goal, resolveSeedFirstFlag(a.SeedFirstIntent))
 			return actool.Text(fmt.Sprintf("task created: %s", t.ID)), nil
 		})
 }

@@ -421,7 +421,10 @@ export const api = {
   initPassword: (password: string, setupToken: string) =>
     post<{ token: string }>("/auth/init", { password, setup_token: setupToken }),
   changePassword: (oldPassword: string, newPassword: string) =>
-    post<{ ok: boolean }>("/auth/change-password", { old_password: oldPassword, new_password: newPassword }),
+    post<{ ok: boolean; token?: string }>("/auth/change-password", {
+      old_password: oldPassword,
+      new_password: newPassword,
+    }),
 
   // ---- tasks ----
   tasks: (companyId: number | null = null) =>
@@ -1330,6 +1333,11 @@ export const api = {
   dryRunTrafficHook: (body: TamperDryRunRequest) => post<TamperDryRunResult>(`/traffic/hooks/dry-run`, body),
 
   // ---- app settings (runtime toggles) ----
+  dnslogSettings: () =>
+    get<{ enabled: boolean; server: string; domain: string; token_set: boolean }>(`/settings/dnslog`),
+  setDNSLogSettings: (value: { enabled: boolean; server: string; domain: string; token?: string }) =>
+    put<{ enabled: boolean; server: string; domain: string; token_set: boolean }>(`/settings/dnslog`, value),
+  testDNSLog: () => post<{ ok: boolean }>(`/settings/dnslog/test`, {}),
   settings: () => get<Settings>(`/settings`),
   setSettings: (patch: Partial<Settings>) => put<Settings>(`/settings`, patch),
   noiseStatus: () => get<import("@/lib/types").NoiseStatus>(`/settings/noise`),

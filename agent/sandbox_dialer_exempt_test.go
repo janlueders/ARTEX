@@ -40,7 +40,7 @@ func TestSandboxScopeDialerExemptsRecordingProxyOnly(t *testing.T) {
 		dialed = append(dialed, addr)
 		return nil, nil
 	}
-	dial := sandboxScopeDialContextDynamic("WebFetch", func(context.Context) *sandbox.EgressPolicy { return pol }, base, "127.0.0.1:8788")
+	dial := sandboxScopeDialContextDynamic("WebFetch", func(context.Context) *sandbox.EgressPolicy { return pol }, base, "127.0.0.1:8788", "")
 
 	if _, err := dial(context.Background(), "tcp", "127.0.0.1:8788"); err != nil {
 		t.Fatalf("exempt recorder dial blocked: %v", err)

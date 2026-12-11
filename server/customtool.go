@@ -849,9 +849,16 @@ func (s *Server) runHTTPTool(ctx context.Context, key string, execRaw json.RawMe
 		// The built-in recording proxy is the platform's own endpoint, not a
 		// target: refusing its dial from the sandbox scope check would fail the
 		// call before the proxy could record it. The URL and every redirect hop
-		// are still checked against the task policy (see sandboxHTTPTransport).
+		// are still checked against the task policy (see sandboxHTTPTransportVia).
 		exempt := agent.RecordingProxyExemptAddr(toolProxy.url, toolProxy.caFile)
-		tr = sandboxHTTPTransport(tr, policyFn, proxyDial, exempt)
+		// Through the recording proxy (use_recording_proxy with capture on)
+		// the transport dials the proxy, not the target: that hop is opened
+		// without the egress check. The tool's own proxy stays a checked hop.
+		hop := ""
+		if toolProxy.own == "" {
+			hop = agent.SandboxProxyHop(toolProxy.url)
+		}
+		tr = sandboxHTTPTransportVia(tr, policyFn, exempt, hop, proxyDial)
 	}
 	if tr != nil {
 		base = tr
@@ -1042,6 +1049,14 @@ func sandboxRedirectCheck(policy func(context.Context) *sandbox.EgressPolicy, ch
 // proxy that records the call stays reachable from the panel. The tool URL and
 // every redirect hop remain policy-checked, and no other address matches.
 func sandboxHTTPTransport(tr *http.Transport, policy func(context.Context) *sandbox.EgressPolicy, proxyDial func(ctx context.Context, network, addr, at string) (net.Conn, error), exemptAddr string) *http.Transport {
+	return sandboxHTTPTransportVia(tr, policy, exemptAddr, "", proxyDial)
+}
+
+// sandboxHTTPTransportVia is sandboxHTTPTransport for a transport whose proxy
+// is the recording proxy at hop (agent.SandboxProxyHop): the connection to
+// exactly hop is not checked against the policy, every other one is. exemptAddr
+// behaves as in sandboxHTTPTransport.
+func sandboxHTTPTransportVia(tr *http.Transport, policy func(context.Context) *sandbox.EgressPolicy, exemptAddr string, hop string, proxyDial func(ctx context.Context, network, addr, at string) (net.Conn, error)) *http.Transport {
 	if tr == nil {
 		base, ok := http.DefaultTransport.(*http.Transport)
 		if !ok {
@@ -1070,7 +1085,7 @@ func sandboxHTTPTransport(tr *http.Transport, policy func(context.Context) *sand
 				return proxyDial(ctx, network, addr, at)
 			}
 		}
-		return agent.SandboxScopeDialContext("http tool", pol, dial)(ctx, network, addr)
+		return agent.SandboxScopeDialContextVia("http tool", pol, hop, dial)(ctx, network, addr)
 	}
 	return tr
 }

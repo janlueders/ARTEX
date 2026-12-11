@@ -575,13 +575,14 @@ func (b *KubernetesBackend) basePodSpec() map[string]any {
 
 func (b *KubernetesBackend) neverList() string { return joinPrefixes(b.never) }
 
-func (b *KubernetesBackend) proxyPodObj(name string, kt *kubeTask, scopeDomains, scopeCIDRs []string, denyRules []DenyRule) map[string]any {
-	denyJSON := "[]"
-	if len(denyRules) > 0 {
-		if raw, err := json.Marshal(denyRules); err == nil {
-			denyJSON = string(raw)
-		}
+func (b *KubernetesBackend) proxyPodObj(name string, kt *kubeTask, scopeDomains, scopeCIDRs []string, denyRules []DenyRule) (map[string]any, error) {
+	raw, err := json.Marshal(denyRules)
+	if err != nil {
+		// Never fall back to an empty list: that widens egress by starting the
+		// proxy with no block rules. Fail the setup instead.
+		return nil, fmt.Errorf("marshal deny rules: %w", err)
 	}
+	denyJSON := string(raw)
 	_, ctrSec := b.podSecurity()
 	spec := b.basePodSpec()
 	// ndots 1: scope names are looked up as given, not first as *.svc.cluster.local.
@@ -628,7 +629,7 @@ func (b *KubernetesBackend) proxyPodObj(name string, kt *kubeTask, scopeDomains,
 		"kind":       "Pod",
 		"metadata":   b.meta(name, kt, ComponentProxy, map[string]string{AnnotationScope: kt.scopeHash}),
 		"spec":       spec,
-	}
+	}, nil
 }
 
 // workerBaseEnv is the environment every worker command runs with, matching the
@@ -1150,7 +1151,11 @@ func (b *KubernetesBackend) setupTask(ctx context.Context, kt *kubeTask, sh stri
 	if !keepProxy {
 		kt.scopeHash = sh
 		n := kubePodName("artex-p-", kt.hash, kt.proxyPod)
-		if err := b.create(ctx, "pods", b.proxyPodObj(n, kt, scopeDomains, scopeCIDRs, denyRules), &created); err != nil {
+		obj, err := b.proxyPodObj(n, kt, scopeDomains, scopeCIDRs, denyRules)
+		if err != nil {
+			return err
+		}
+		if err := b.create(ctx, "pods", obj, &created); err != nil {
 			return fmt.Errorf("create proxy pod: %w", err)
 		}
 		kt.proxyPod, kt.proxyUID = n, created.Metadata.UID
