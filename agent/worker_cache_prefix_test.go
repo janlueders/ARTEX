@@ -227,7 +227,7 @@ func TestWorkerExecuteCachePrefixEndToEnd(t *testing.T) {
 		return prov.last()
 	}
 
-	// 1. Flag explicitly OFF: legacy segments and boundary. With a global deferred
+	// 1. Flag OFF (explicit opt-out): legacy segments and boundary. With a global deferred
 	// tool block, deferredSystem emits [sysText, deferredBlock] with boundary=2,
 	// and norma's UntrustedOutputBoundary (on by default) appends its fixed note as
 	// System[2], giving len=3 and boundary=2.
@@ -357,5 +357,17 @@ func TestWorkerExecuteCachePrefixEndToEnd(t *testing.T) {
 	if mainOn.DynamicBoundary != mainOff.DynamicBoundary || !slices.Equal(mainOn.System, mainOff.System) {
 		t.Fatalf("mainagent changed under ARTEX_CACHE_PREFIX=1: off=(%d,len=%d) on=(%d,len=%d)",
 			mainOff.DynamicBoundary, len(mainOff.System), mainOn.DynamicBoundary, len(mainOn.System))
+	}
+}
+
+func TestCachePrefixDefaultOnWithOptOut(t *testing.T) {
+	for _, tc := range []struct {
+		env  string
+		want bool
+	}{{"", true}, {"1", true}, {"yes", true}, {"0", false}, {"false", false}, {" OFF ", false}, {"no", false}} {
+		t.Setenv(CachePrefixEnv, tc.env)
+		if got := cachePrefixEnabled(); got != tc.want {
+			t.Fatalf("ARTEX_CACHE_PREFIX=%q: enabled=%v, want %v", tc.env, got, tc.want)
+		}
 	}
 }
