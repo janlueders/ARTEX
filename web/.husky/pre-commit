@@ -1,5 +1,9 @@
-# Git runs hooks from the repository root; the commands below expect web/.
-cd web || exit 1
+#!/bin/sh
+set -eu
+
+repo_root="$(git rev-parse --show-toplevel)"
+cd "$repo_root/web"
+
 npm run generate:presets
-git add src/lib/preferences/theme.ts
+git -C "$repo_root" add web/src/lib/preferences/theme.ts
 npm exec -- lint-staged

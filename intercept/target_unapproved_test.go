@@ -59,9 +59,9 @@ func TestTargetCapAppliesBeforeAnyLookup(t *testing.T) {
 		parts = append(parts, h+":80")
 	}
 	g.blocked("400 names", TargetTooMany, g.check("Bash", bashCall("echo "+strings.Join(parts, " "))))
-	// BlockRules, Exemptions, EgressGrants and ScopePins, once each.
-	if g.res.total() != 0 || g.store.reads != 4 {
-		t.Fatalf("%d lookups and %d store reads, want none and 4", g.res.total(), g.store.reads)
+	// BountyHost, BlockRules, Exemptions, EgressGrants and ScopePins, once each.
+	if g.res.total() != 0 || g.store.reads != 5 {
+		t.Fatalf("%d lookups and %d store reads, want none and 5", g.res.total(), g.store.reads)
 	}
 
 	// A pinned name in the same call is not resolved either once the cap is hit.
@@ -89,8 +89,10 @@ func TestPinsReadOncePerCall(t *testing.T) {
 		cmd += " https://" + h + "/"
 	}
 	g.passes("eight pinned names", g.check("Bash", bashCall(cmd)))
-	if g.store.reads != 4 {
-		t.Fatalf("%d store reads, want 4 (rules, exemptions, grants, pins)", g.store.reads)
+	// A curl command is network-capable, so blockBountyCommand also reads
+	// BountyHost (once at the gate's entry, once again in run()).
+	if g.store.reads != 6 {
+		t.Fatalf("%d store reads, want 6 (bounty host x2, rules, exemptions, grants, pins)", g.store.reads)
 	}
 }
 

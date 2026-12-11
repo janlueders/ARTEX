@@ -2,6 +2,7 @@ package intercept
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/netip"
 	"slices"
@@ -9,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Autumn-27/artex/bounty"
 	"github.com/Autumn-27/artex/db"
 )
 
@@ -23,6 +25,8 @@ const (
 	TargetRuleBlocked = "TARGET_RULE_BLOCKED"
 	// TargetTooMany: the call names more unpinned targets than one call may request.
 	TargetTooMany = "TARGET_TOO_MANY"
+	// TargetBountyScopeBlocked is a hard boundary for operator-approved bounty hosts.
+	TargetBountyScopeBlocked = "TARGET_BOUNTY_SCOPE_BLOCKED"
 )
 
 // maxUnpinnedTargets is how many distinct targets without a covering pin one
@@ -35,6 +39,9 @@ const literalResolver = "literal"
 
 // targetStore is what the gate reads and writes. The database implements it.
 type targetStore interface {
+	// ApprovedBountyHost reports whether this task is bounty-scoped and, if so,
+	// the exact host approved by the operator. Errors fail closed.
+	ApprovedBountyHost(context.Context, db.TargetScopeRef) (string, bool, error)
 	// BlockRules returns the asset block rules that apply to the scope: the
 	// global ones and, for a task, its own. Allow rules play no role in the gate.
 	BlockRules(scope db.TargetScopeRef) ([]db.AssetInterceptRule, error)
@@ -56,6 +63,24 @@ type targetStore interface {
 }
 
 type dbTargetStore struct{ d *db.DB }
+
+func (s dbTargetStore) ApprovedBountyHost(ctx context.Context, scope db.TargetScopeRef) (string, bool, error) {
+	if scope.TaskID == 0 {
+		return "", false, nil
+	}
+	approvedHost, isBounty, err := s.d.ApprovedBountyHost(ctx, scope.TaskID)
+	if err != nil {
+		return "", false, err
+	}
+	if !isBounty {
+		return "", false, nil
+	}
+	target, ok := NormalizeTarget(approvedHost)
+	if !ok || target.Kind != TargetDomain || target.Port != 0 || !bounty.IsPublicHostname(target.Host) {
+		return "", true, errors.New("invalid approved bounty host")
+	}
+	return target.Host, true, nil
+}
 
 func (s dbTargetStore) BlockRules(scope db.TargetScopeRef) ([]db.AssetInterceptRule, error) {
 	rules, err := s.d.ListAssetInterceptRules()
@@ -117,6 +142,34 @@ func (s dbTargetStore) LogDecision(r db.TargetDecision) error {
 	return err
 }
 
+// blockBountyCommand applies bounty-only shell restrictions. Ordinary tasks
+// keep their existing behavior; bounty tasks allow only a small local-command
+// allowlist and reject all other commands before execution.
+func (i *Interceptor) blockBountyCommand(ctx context.Context, scope TargetScope, toolName string, input []byte, reason string) (bool, TargetResult) {
+	if i == nil || i.targets == nil {
+		return true, TargetResult{Code: TargetGateUnavailable, Reason: "the session's target scope carries no gate"}
+	}
+	ref, err := scope.ref()
+	if err != nil {
+		return true, TargetResult{Code: TargetGateUnavailable, Reason: err.Error()}
+	}
+	c := &targetCheck{i: i, ctx: ctx, scope: scope, ref: ref, tool: toolName, input: input}
+	ct := &checkedTarget{Target: Target{Kind: TargetDomain, Host: "unresolved-shell-target"}}
+	host, isBounty, err := i.targets.ApprovedBountyHost(ctx, ref)
+	if err != nil {
+		_, res := c.block(TargetGateUnavailable, "gate_unavailable", ct, "the bounty authorization host could not be read: "+err.Error())
+		return true, res
+	}
+	if !isBounty {
+		return false, TargetResult{}
+	}
+	if host != "" {
+		ct.Host = host
+	}
+	_, res := c.block(TargetBountyScopeBlocked, "bounty_scope_blocked", ct, reason)
+	return true, res
+}
+
 // CheckTargets decides, for one tool call of a gated scope, whether every
 // network target the call declares may be reached: extraction, asset block
 // rules, exemptions, resolution and the pin lookup. It creates no approval
@@ -146,7 +199,17 @@ func (i *Interceptor) CheckTargets(ctx context.Context, scope TargetScope, toolN
 			return nil, res
 		}
 	}
+	if command, isShell := shellCommand(toolName, input); isShell && !bountyLocalCommandAllowed(command) {
+		if blocked, res := i.blockBountyCommand(ctx, scope, toolName, input, "bounty tasks allow only local inspection commands; use the host-aware HTTP tools for network access"); blocked {
+			return nil, res
+		}
+	}
 	declared := extractDeclared(toolName, input)
+	if declared.opaque {
+		if blocked, res := i.blockBountyCommand(ctx, scope, toolName, input, "the declared network destination cannot be verified against the operator-approved bounty host"); blocked {
+			return nil, res
+		}
+	}
 	if len(declared.targets) == 0 {
 		return nil, TargetResult{}
 	}
@@ -238,6 +301,19 @@ func (c *targetCheck) readPins() error {
 	return nil
 }
 
+func bountyResolutionIsPublic(ips []string) bool {
+	if len(ips) == 0 {
+		return false
+	}
+	for _, rawIP := range ips {
+		addr, err := netip.ParseAddr(rawIP)
+		if err != nil || IsNonPublicAddr(addr) {
+			return false
+		}
+	}
+	return true
+}
+
 // What let a target pass, recorded in checkedTarget.cover.
 const (
 	coverDerived  = "derived"     // an exemption derived from the configuration
@@ -277,6 +353,20 @@ func (c *targetCheck) run(targets []Target) ([]TargetRequest, TargetResult) {
 		return nil, TargetResult{Code: TargetGateUnavailable, Host: targets[0].Host, Port: targets[0].Port, Reason: err.Error()}
 	}
 	first := &checkedTarget{Target: targets[0]}
+	approvedHost, isBounty, err := i.targets.ApprovedBountyHost(c.ctx, c.ref)
+	if err != nil {
+		return c.block(TargetGateUnavailable, "gate_unavailable", first, "the bounty authorization host could not be read: "+err.Error())
+	}
+	if isBounty {
+		if !bounty.IsPublicHostname(approvedHost) {
+			return c.block(TargetBountyScopeBlocked, "bounty_scope_blocked", first, "bounty task has an invalid or reserved approved hostname")
+		}
+		for _, target := range targets {
+			if target.Kind != TargetDomain || target.Host != approvedHost {
+				return c.block(TargetBountyScopeBlocked, "bounty_scope_blocked", &checkedTarget{Target: target}, fmt.Sprintf("bounty task is restricted to the operator-approved host %q", approvedHost))
+			}
+		}
+	}
 	rules, err := i.targets.BlockRules(c.ref)
 	if err != nil {
 		return c.block(TargetGateUnavailable, "gate_unavailable", first, "the asset rules could not be read: "+err.Error())
@@ -322,6 +412,26 @@ func (c *targetCheck) run(targets []Target) ([]TargetRequest, TargetResult) {
 			return c.block(TargetRuleBlocked, "rule_blocked", ct, fmt.Sprintf("%s is blocked by an asset rule. %s", t, rule.Reason()))
 		}
 	}
+	// A bounty task resolves every declared name up front and rejects a
+	// private answer: a configured LLM/proxy/search endpoint must not let a
+	// bounty task reach an internal address through a name no asset rule
+	// matches. Ordinary tasks keep the gate's usual rule: a name nothing
+	// approved is resolved only when a request is about to be raised (below),
+	// never eagerly, so a name nothing approved is never looked up.
+	if isBounty {
+		for _, ct := range checked {
+			if ct.Kind != TargetDomain {
+				continue
+			}
+			c.resolve(ct, c.fresh)
+			if ct.err == nil && !bountyResolutionIsPublic(ct.ips) {
+				return c.block(TargetBountyScopeBlocked, "bounty_scope_blocked", ct, "bounty host resolves to a non-public address")
+			}
+			if rule, hit := blockRule(rules, ct); hit {
+				return c.block(TargetRuleBlocked, "rule_blocked", ct, fmt.Sprintf("%s is blocked by an asset rule. %s", ct.Target, rule.Reason()))
+			}
+		}
+	}
 
 	i.mu.RLock()
 	proxied := i.upstreamProxy
@@ -345,7 +455,10 @@ func (c *targetCheck) run(targets []Target) ([]TargetRequest, TargetResult) {
 	var uses []func()
 	decide := func(n int, ct *checkedTarget) TargetResult {
 		key := db.TargetKey(ct.Host, ct.Port)
-		if ex.derived[key] {
+		// A derived endpoint must not grant bounty traffic an implicit pin:
+		// continue through normal pin coverage so the dial path remains bound
+		// to the reviewed public addresses.
+		if ex.derived[key] && !isBounty {
 			ct.cover = coverDerived
 			uses = append(uses, func() { c.exemptUsed(ct, ex.digest) })
 			return TargetResult{}
@@ -402,6 +515,10 @@ func (c *targetCheck) run(targets []Target) ([]TargetRequest, TargetResult) {
 				_, res := c.block(TargetResolveFailed, "resolve_failed", ct, c.resolveFailure(ct))
 				return res
 			}
+			if isBounty && !bountyResolutionIsPublic(ct.ips) {
+				_, res := c.block(TargetBountyScopeBlocked, "bounty_scope_blocked", ct, "bounty host resolves to a non-public address")
+				return res
+			}
 			if rule, hit := blockRule(rules, ct); hit {
 				_, res := c.block(TargetRuleBlocked, "rule_blocked", ct, fmt.Sprintf("%s is blocked by an asset rule. %s", ct.Target, rule.Reason()))
 				return res
@@ -453,7 +570,13 @@ func (c *targetCheck) run(targets []Target) ([]TargetRequest, TargetResult) {
 				named = append(named, n)
 				continue
 			}
-			ct.unresolved = true
+			if !isBounty {
+				ct.unresolved = true
+			}
+			// A bounty task's approved host is authorized by the program,
+			// not by a human pin: left unmarked, it falls through decide's
+			// ordinary resolve-before-request path below instead of being
+			// requested by name sight unseen.
 		}
 		if res := decide(n, ct); res.Code != "" {
 			return nil, res
