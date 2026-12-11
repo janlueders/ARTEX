@@ -242,9 +242,11 @@ func (e *Engine) withTaskSandbox(ctx context.Context, taskID string) (context.Co
 		pg = e.m.pg
 	}
 	// taskSandboxRunInfoChecked's own error is re-derived below via
-	// taskSandboxRunInfo; done first so a read/parse failure (which would
-	// otherwise leave the deny set empty and fail OPEN, not closed) stops the
-	// planner/worker from running at all, matching #821's fail-closed contract.
+	// taskSandboxRunInfo; done first so a read/parse failure of the deny set
+	// (#821) or of the operator's global proxy (#907/#910) — either of which
+	// would otherwise fail OPEN, not closed, by silently dropping the deny
+	// rules or dialing direct past a configured corporate proxy — stops the
+	// planner/worker from running at all.
 	if _, err := taskSandboxRunInfoChecked(pg, e.sandboxDataDir, taskID); err != nil {
 		return ctx, fmt.Errorf("task %s sandbox policy: %w", taskID, err)
 	}

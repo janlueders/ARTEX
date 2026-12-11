@@ -53,6 +53,9 @@ const (
 	// including the variable name. Linux rejects an entry above MAX_ARG_STRLEN
 	// (128 KiB) with E2BIG, which would keep the proxy from starting.
 	MaxDenyEnvBytes = 120 << 10
+	// MaxUpstreamURLBytes bounds the operator's global_proxy URL accepted on
+	// the exec wire: generous for any real proxy URL, hostile to floods.
+	MaxUpstreamURLBytes = 8192
 
 	LabelTask      = "artex.task"
 	LabelComponent = "artex.component"
@@ -95,6 +98,12 @@ type ExecRequest struct {
 	Env          map[string]string `json:"env,omitempty"`
 	ScopeDomains []string          `json:"scope_domains,omitempty"`
 	ScopeCIDRs   []string          `json:"scope_cidrs,omitempty"`
+	// EgressUpstream is the operator's global proxy (Settings), applied by
+	// the per-task egress proxy as dial transport for ALLOWED flows only.
+	// Empty = direct. The worker never sees it; credentials stay in the
+	// egress container env.
+	EgressUpstream string `json:"egress_upstream,omitempty"`
+
 	// droppedScope holds the scope entries ValidateExecRequest dropped as
 	// invalid, for the runner's log.
 	droppedScope []string

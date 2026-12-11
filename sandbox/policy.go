@@ -56,6 +56,9 @@ func mustParsePrefixes(raw []string) []netip.Prefix {
 }
 
 // EgressLogEntry is one JSON line logged per connection per CONTRACT.md §5.
+// Upstream records the dial transport ("direct" or the credential-free
+// upstream host:port): the decision is policy, the transport is where the
+// allowed bytes actually went.
 type EgressLogEntry struct {
 	TaskID     string `json:"task_id"`
 	TS         string `json:"ts"`
@@ -65,6 +68,7 @@ type EgressLogEntry struct {
 	Protocol   string `json:"protocol"`
 	Decision   string `json:"decision"`
 	Bytes      int64  `json:"bytes"`
+	Upstream   string `json:"upstream,omitempty"`
 }
 
 // EgressLogger writes JSONL connection records to stdout and optionally a per-task file.
@@ -141,6 +145,10 @@ type EgressPolicy struct {
 	Resolver func(ctx context.Context, host string) ([]netip.Addr, error)
 	Dialer   func(ctx context.Context, network, addr string) (net.Conn, error)
 	Logger   *EgressLogger
+	// Upstream, when set, is the corporate proxy that CARRIES allowed
+	// traffic. It never decides: ResolveAndCheck still runs first, and the
+	// policy-scope question is never delegated to the upstream.
+	Upstream *url.URL
 	// Never lists prefixes denied even when a scope CIDR covers them (the
 	// Kubernetes backend passes cluster and metadata ranges here).
 	Never []netip.Prefix
@@ -602,7 +610,11 @@ func (p *EgressPolicy) ResolveAndCheck(ctx context.Context, host string) (netip.
 	return addrs[0].Unmap(), fmt.Errorf("egress denied: %q resolved only to disallowed/private/non-public address %s", h, addrs[0].Unmap())
 }
 
-// DialPinned enforces the policy, pins the resolved IP, and dials directly to that IP.
+// DialPinned enforces the policy, pins the resolved IP, and dials the
+// target directly — or, when p.Upstream is set, hands the ALLOWED flow to
+// the upstream transport. The decision is always local: ResolveAndCheck
+// runs first, deny never dials anything, and an upstream failure is audited
+// as "error" without ever widening scope.
 func (p *EgressPolicy) DialPinned(ctx context.Context, host string, port int, protocol string) (net.Conn, netip.Addr, error) {
 	if port <= 0 || port > 65535 {
 		p.logDecision(host, port, "", protocol, "deny", 0)
@@ -616,6 +628,20 @@ func (p *EgressPolicy) DialPinned(ctx context.Context, host string, port int, pr
 		}
 		p.logDecision(host, port, ipStr, protocol, "deny", 0)
 		return nil, addr, err
+	}
+	if p.Upstream != nil {
+		// Hand the upstream the RESOLVED literal, not the name: our pin is
+		// the decision, and re-resolving the name upstream would let the
+		// transport drift to a different address than the one we allow-listed
+		// (the exact divergence pinned dialing exists to remove). CONNECT
+		// authority and SOCKS5 ATYP therefore carry addr; inner TLS/HTTP
+		// semantics (SNI, Host) are end-to-end and unaffected.
+		conn, err := dialUpstream(ctx, p, addr.String(), port)
+		if err != nil {
+			p.logDecision(host, port, addr.String(), protocol, "error", 0)
+			return nil, addr, err
+		}
+		return conn, addr, nil
 	}
 	target := net.JoinHostPort(addr.String(), strconv.Itoa(port))
 	dialFn := p.Dialer
@@ -641,6 +667,7 @@ func (p *EgressPolicy) logDecision(host string, port int, ip, protocol, decision
 			Protocol:   protocol,
 			Decision:   decision,
 			Bytes:      n,
+			Upstream:   UpstreamLabel(p.Upstream),
 		})
 	}
 }

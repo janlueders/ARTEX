@@ -129,21 +129,21 @@ func TestSetDenyRejectsInvalidRules(t *testing.T) {
 // case: saving a block rule while a worker exists must change the fingerprint,
 // otherwise ensureTask keeps the old proxy and the rule silently does nothing.
 func TestScopeFingerprintIncludesDenyRules(t *testing.T) {
-	without := scopeFingerprint([]string{"example.com"}, []string{"203.0.113.0/24"}, nil)
+	without := scopeFingerprint([]string{"example.com"}, []string{"203.0.113.0/24"}, nil, "")
 	with := scopeFingerprint([]string{"example.com"}, []string{"203.0.113.0/24"}, []DenyRule{
 		{Kind: "exact_domain", Pattern: "admin.example.com"},
-	})
+	}, "")
 	if without == with {
 		t.Fatal("scopeFingerprint ignored the deny rules")
 	}
 	a := scopeFingerprint(nil, nil, []DenyRule{
 		{Kind: "domain_suffix", Pattern: "b.example"},
 		{Kind: "exact_domain", Pattern: "a.example"},
-	})
+	}, "")
 	b := scopeFingerprint(nil, nil, []DenyRule{
 		{Kind: "exact_domain", Pattern: "a.example"},
 		{Kind: "domain_suffix", Pattern: "b.example"},
-	})
+	}, "")
 	if a != b {
 		t.Fatalf("scopeFingerprint is order-dependent: %q != %q", a, b)
 	}

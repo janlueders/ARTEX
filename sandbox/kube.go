@@ -101,6 +101,10 @@ type kubeTask struct {
 	taskID    string
 	hash      string
 	scopeHash string
+	// upstream is the operator's global proxy for this task's egress pod
+	// (transient: recreated pods get it from the exec that triggered them;
+	// scopeHash in the pod annotation is the credential-free digest).
+	upstream  string
 	workerPod string // pod names are unique per generation (kubePodName)
 	workerUID string
 	proxyPod  string
@@ -593,6 +597,9 @@ func (b *KubernetesBackend) proxyPodObj(name string, kt *kubeTask, scopeDomains,
 			map[string]any{"name": "ARTEX_EGRESS_LOG_PATH", "value": "/audit/egress.jsonl"},
 			map[string]any{"name": "ARTEX_NEVER_CIDRS", "value": b.neverList()},
 			map[string]any{"name": "ARTEX_DENY_RULES", "value": denyJSON},
+			// Operator global proxy: transport only, never a decision; the
+			// worker pod never receives it (credentials stay in this pod).
+			map[string]any{"name": "ARTEX_EGRESS_UPSTREAM", "value": kt.upstream},
 		},
 		"ports": []any{
 			map[string]any{"name": "http-proxy", "containerPort": DefaultProxyPort, "protocol": "TCP"},
@@ -1034,7 +1041,7 @@ func (b *KubernetesBackend) cleanupTask(ctx context.Context, hash string) (found
 	return found, nil
 }
 
-func (b *KubernetesBackend) ensureTask(ctx context.Context, taskID string, scopeDomains, scopeCIDRs []string, denyRules []DenyRule) (*kubeTask, error) {
+func (b *KubernetesBackend) ensureTask(ctx context.Context, taskID string, scopeDomains, scopeCIDRs []string, denyRules []DenyRule, upstream string) (*kubeTask, error) {
 	unlock, deleted := b.lockTask(taskID)
 	defer unlock()
 	if deleted {
@@ -1046,7 +1053,8 @@ func (b *KubernetesBackend) ensureTask(ctx context.Context, taskID string, scope
 		cp := *cur
 		kt = &cp
 	}
-	sh := sha256Hex(scopeFingerprint(scopeDomains, scopeCIDRs, denyRules))
+	kt.upstream = strings.TrimSpace(upstream)
+	sh := sha256Hex(scopeFingerprint(scopeDomains, scopeCIDRs, denyRules, kt.upstream))
 	proxyOK, err := b.podAlive(ctx, kt.proxyPod, kt.proxyUID)
 	workerOK := false
 	if err == nil {
@@ -1250,7 +1258,7 @@ func (b *KubernetesBackend) Exec(ctx context.Context, taskID string, req ExecReq
 	}
 	req.ScopeCIDRs = b.scopeForCluster(req.ScopeCIDRs)
 	start := time.Now()
-	kt, err := b.ensureTask(ctx, taskID, req.ScopeDomains, req.ScopeCIDRs, req.DenyRules)
+	kt, err := b.ensureTask(ctx, taskID, req.ScopeDomains, req.ScopeCIDRs, req.DenyRules, req.EgressUpstream)
 	if err != nil {
 		return ExecResponse{}, err
 	}

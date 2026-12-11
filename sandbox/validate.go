@@ -219,6 +219,22 @@ func ValidateExecRequest(req *ExecRequest) error {
 			return fmt.Errorf("%w: deny_rules serialize to %d bytes; ARTEX_DENY_RULES must stay below %d bytes (Linux MAX_ARG_STRLEN)", ErrBadRequest, n, MaxDenyEnvBytes)
 		}
 	}
+	// EgressUpstream is a wire field and gets the same entry-point rigor as
+	// its siblings: NUL, size, then parseability. The parse reuses the
+	// single upstream parser so the exec validator, the egress binary, and
+	// Settings accept exactly the same shapes (and its failures are
+	// credential-redacted, safe for a 400 response body).
+	if strings.ContainsRune(req.EgressUpstream, 0) {
+		return fmt.Errorf("%w: egress_upstream contains NUL byte", ErrBadRequest)
+	}
+	if len(req.EgressUpstream) > MaxUpstreamURLBytes {
+		return fmt.Errorf("%w: egress_upstream exceeds %d bytes", ErrBadRequest, MaxUpstreamURLBytes)
+	}
+	if req.EgressUpstream != "" {
+		if _, err := ParseUpstreamProxy(req.EgressUpstream); err != nil {
+			return fmt.Errorf("%w: egress_upstream: %v", ErrBadRequest, err)
+		}
+	}
 	return ValidateEnv(req.Env)
 }
 

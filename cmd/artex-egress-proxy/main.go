@@ -35,6 +35,15 @@ func main() {
 		logPath = fmt.Sprintf("/app/data/tasks/%s/egress.jsonl", taskID)
 	}
 
+	// Optional corporate/global proxy (Settings -> global_proxy), applied as
+	// dial transport for policy-allowed flows only. An invalid value is a
+	// fatal config error: fail closed loudly rather than silently ignoring
+	// the operator's egress configuration.
+	upstream, err := sandbox.ParseUpstreamProxy(os.Getenv("ARTEX_EGRESS_UPSTREAM"))
+	if err != nil {
+		log.Fatalf("[egress-proxy] invalid ARTEX_EGRESS_UPSTREAM: %v", err)
+	}
+
 	logger := sandbox.NewEgressLogger(taskID, logPath, os.Stdout)
 	defer logger.Close()
 
@@ -60,6 +69,7 @@ func main() {
 	if err := policy.SetDeny(deny); err != nil {
 		log.Fatalf("[egress-proxy] invalid deny policy: %v", err)
 	}
+	policy.Upstream = upstream
 	proxy := sandbox.NewEgressProxy(policy)
 
 	if caCert, caKey := strings.TrimSpace(os.Getenv("ARTEX_RECORD_CA_CERT")), strings.TrimSpace(os.Getenv("ARTEX_RECORD_CA_KEY")); caCert != "" && caKey != "" {
@@ -81,7 +91,11 @@ func main() {
 
 	httpAddr := fmt.Sprintf(":%d", httpPort)
 	socksAddr := fmt.Sprintf(":%d", socksPort)
-	log.Printf("[egress-proxy] task=%s http=%s socks5=%s domains=%d cidrs=%d never=%d deny=%d", taskID, httpAddr, socksAddr, len(domains), len(cidrs), len(policy.Never), len(deny))
+	upstreamLabel := "direct"
+	if upstream != nil {
+		upstreamLabel = sandbox.UpstreamLabel(upstream)
+	}
+	log.Printf("[egress-proxy] task=%s http=%s socks5=%s domains=%d cidrs=%d never=%d deny=%d upstream=%s", taskID, httpAddr, socksAddr, len(domains), len(cidrs), len(policy.Never), len(deny), upstreamLabel)
 	if err := proxy.ListenAndServe(ctx, httpAddr, socksAddr); err != nil {
 		log.Fatalf("[egress-proxy] failed: %v", err)
 	}

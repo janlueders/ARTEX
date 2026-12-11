@@ -3,7 +3,9 @@ package sandbox
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -65,7 +67,8 @@ type taskContainers struct {
 	proxyAddr string
 	netName   string
 	scopeHash string
-	denyRules []DenyRule // last deny rules applied to this task's proxy
+	denyRules      []DenyRule // last deny rules applied to this task's proxy
+	egressUpstream string     // last operator global-proxy URL applied to this task's proxy
 	// cleanupMu serializes creation, recovery on exec, and cleanup for this task.
 	// Commands may execute concurrently, but lifecycle changes share this lock.
 	cleanupMu sync.Mutex
@@ -758,7 +761,13 @@ func (b *DockerBackend) hostCAPublicDir(ctx context.Context) string {
 	return filepath.Join(b.resolveHostCADir(ctx), "public")
 }
 
-func scopeFingerprint(domains, cidrs []string, deny []DenyRule) string {
+// scopeFingerprint covers everything that changes the egress proxy's dial
+// behavior: the scope lists, the deny rules AND the upstream transport, so a
+// block-rule or global-proxy change recreates the task's proxy on the next
+// exec exactly like a scope change does. The upstream may carry credentials,
+// so only its digest is kept: the fingerprint is compared (and may be
+// logged), never the password.
+func scopeFingerprint(domains, cidrs []string, deny []DenyRule, upstream string) string {
 	d := append([]string(nil), domains...)
 	c := append([]string(nil), cidrs...)
 	sort.Strings(d)
@@ -783,10 +792,17 @@ func scopeFingerprint(domains, cidrs []string, deny []DenyRule) string {
 		b.WriteString(":")
 		b.WriteString(rule.Pattern)
 	}
+	b.WriteString("|")
+	if trimmed := strings.TrimSpace(upstream); trimmed != "" {
+		sum := sha256.Sum256([]byte(trimmed))
+		b.WriteString("up:" + hex.EncodeToString(sum[:]))
+	} else {
+		b.WriteString("direct")
+	}
 	return b.String()
 }
 
-func (b *DockerBackend) ensureTask(ctx context.Context, taskID string, scopeDomains, scopeCIDRs []string, denyRules []DenyRule) (*taskContainers, error) {
+func (b *DockerBackend) ensureTask(ctx context.Context, taskID string, scopeDomains, scopeCIDRs []string, denyRules []DenyRule, egressUpstream string) (*taskContainers, error) {
 	b.mu.Lock()
 	tc := b.tasks[taskID]
 	if tc == nil {
@@ -794,7 +810,7 @@ func (b *DockerBackend) ensureTask(ctx context.Context, taskID string, scopeDoma
 		b.tasks[taskID] = tc
 	}
 	b.mu.Unlock()
-	return b.ensureTaskState(ctx, tc, scopeDomains, scopeCIDRs, denyRules, nil)
+	return b.ensureTaskState(ctx, tc, scopeDomains, scopeCIDRs, denyRules, egressUpstream, nil)
 }
 
 // MCP callers pin a lifecycle epoch so a pause/delete cannot revive task resources.
@@ -810,15 +826,20 @@ func taskResolverFile(servers []string) []byte {
 	return []byte(rb.String())
 }
 
-func (b *DockerBackend) ensureTaskState(ctx context.Context, tc *taskContainers, scopeDomains, scopeCIDRs []string, denyRules []DenyRule, epoch *uint64) (*taskContainers, error) {
+func (b *DockerBackend) ensureTaskState(ctx context.Context, tc *taskContainers, scopeDomains, scopeCIDRs []string, denyRules []DenyRule, egressUpstream string, epoch *uint64) (*taskContainers, error) {
 	tc.cleanupMu.Lock()
 	defer tc.cleanupMu.Unlock()
-	// A caller that does not carry its own deny rules (MCP re-entry, tests)
-	// keeps the task's last-applied set rather than silently clearing it.
+	// A caller that does not carry its own deny rules or upstream (MCP
+	// re-entry, tests) keeps the task's last-applied values rather than
+	// silently clearing them.
 	if denyRules != nil {
 		tc.denyRules = denyRules
 	}
 	denyRules = tc.denyRules
+	if egressUpstream != "" {
+		tc.egressUpstream = egressUpstream
+	}
+	egressUpstream = tc.egressUpstream
 	// Delete may have completed while this request waited for the lifecycle lock.
 	b.mu.Lock()
 	current := b.tasks[tc.taskID] == tc && (epoch == nil || tc.mcpEpoch == *epoch)
@@ -832,7 +853,7 @@ func (b *DockerBackend) ensureTaskState(ctx context.Context, tc *taskContainers,
 	tc.netName = netName
 	proxyName := ProxyName(taskID)
 	workerName := "artex-worker-" + taskID
-	sh := scopeFingerprint(scopeDomains, scopeCIDRs, denyRules)
+	sh := scopeFingerprint(scopeDomains, scopeCIDRs, denyRules, egressUpstream)
 
 	if tc.scopeHash == sh {
 		proxyOK := false
@@ -907,6 +928,12 @@ func (b *DockerBackend) ensureTaskState(ctx context.Context, tc *taskContainers,
 			fmt.Sprintf("ARTEX_SOCKS_PORT=%d", DefaultSocksPort),
 			"ARTEX_EGRESS_LOG_PATH=/audit/egress.jsonl",
 			"ARTEX_NEVER_CIDRS=" + never,
+		}
+		if strings.TrimSpace(egressUpstream) != "" {
+			// Raw URL (credentials included) travels ONLY in the egress
+			// container env; the worker gets the credential-free proxy URL
+			// and every log line uses the credential-stripped label.
+			proxyEnv = append(proxyEnv, "ARTEX_EGRESS_UPSTREAM="+strings.TrimSpace(egressUpstream))
 		}
 		proxyBinds := []string{b.hostAuditDir(ctx, taskID) + ":/audit:rw"}
 		// Local traffic-recorder (sandbox/record.go): best-effort, closes the
@@ -1104,7 +1131,7 @@ func (b *DockerBackend) ensureWorkerStarted(ctx context.Context, tc *taskContain
 // Exec runs req.Argv directly inside the task's worker container via /usr/local/bin/artex-exec-wrap
 // (zero shell interpolation, isolated process group, SIGTERM -> 5s -> SIGKILL on timeout).
 func (b *DockerBackend) Exec(ctx context.Context, taskID string, req ExecRequest) (ExecResponse, error) {
-	tc, err := b.ensureTask(ctx, taskID, req.ScopeDomains, req.ScopeCIDRs, req.DenyRules)
+	tc, err := b.ensureTask(ctx, taskID, req.ScopeDomains, req.ScopeCIDRs, req.DenyRules, req.EgressUpstream)
 	if err != nil {
 		return ExecResponse{}, err
 	}
