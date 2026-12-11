@@ -55,7 +55,7 @@ esac; done; echo artex-probe:blocked` }}
       (list "GIT_CONFIG_KEY_2" "^credential[.]helper$") (list "GIT_CONFIG_VALUE_2" "^$")
       (list "GIT_CONFIG_KEY_3" "^protocol[.]ext[.]allow$") (list "GIT_CONFIG_VALUE_3" "^$")
       (list "GIT_CONFIG_KEY_4" "^core[.]hooksPath$") (list "GIT_CONFIG_VALUE_4" "^/usr/local/share/artex-no-hooks$") }}
-{{- $proxyEnv := list "ARTEX_TASK_ID" "ARTEX_SCOPE_DOMAINS" "ARTEX_SCOPE_CIDRS" "ARTEX_PROXY_PORT" "ARTEX_SOCKS_PORT" "ARTEX_EGRESS_LOG_PATH" "ARTEX_NEVER_CIDRS" }}
+{{- $proxyEnv := list "ARTEX_TASK_ID" "ARTEX_SCOPE_DOMAINS" "ARTEX_SCOPE_CIDRS" "ARTEX_PROXY_PORT" "ARTEX_SOCKS_PORT" "ARTEX_EGRESS_LOG_PATH" "ARTEX_NEVER_CIDRS" "ARTEX_DENY_RULES" "ARTEX_EGRESS_UPSTREAM" }}
 {{- $defaultToleration := "has(t.key) && t.key in ['node.kubernetes.io/not-ready', 'node.kubernetes.io/unreachable'] && has(t.effect) && t.effect == 'NoExecute'" }}
 {{- $taskLabels := "{'artex.managed_by': 'artex-runner', 'artex.task_hash': %s.substring(8, 40), 'artex.component': %s.startsWith('artex-w-') ? 'worker' : 'egress-proxy'}" }}
 apiVersion: admissionregistration.k8s.io/v1
