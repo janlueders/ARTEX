@@ -50,6 +50,8 @@ var noTargetTools = strSet(
 	"Compress",
 	// recorded traffic
 	"traffic_search", "traffic_get", "traffic_blob", "traffic_messages", "diff_identity",
+	// operator-configured S3 object storage (paths are object keys, not network targets)
+	"s3_list", "s3_read", "s3_upload", "s3_download", "s3_delete",
 )
 
 // ExtractTargets returns the network targets a tool call declares in its
