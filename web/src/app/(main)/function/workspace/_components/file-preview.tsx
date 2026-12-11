@@ -2,6 +2,7 @@
 
 import * as React from "react";
 
+import { useQuery } from "@tanstack/react-query";
 import {
   BookOpenIcon,
   BracesIcon,
@@ -17,8 +18,7 @@ import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { toast } from "sonner";
 
-import { JsonBody, MarkupBody } from "@/components/http-code-block";
-import { Markdown, sameOriginImageSrc } from "@/components/markdown";
+import { sameOriginImageSrc } from "@/components/markdown";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
@@ -26,6 +26,7 @@ import { t } from "@/i18n";
 import { api } from "@/lib/api";
 import { formatBytes } from "@/lib/format";
 import { httpHref } from "@/lib/http-href";
+import { queryKeys } from "@/lib/query/keys";
 import { cn, copyText } from "@/lib/utils";
 
 import {
@@ -38,15 +39,6 @@ import {
   type WorkspacePreviewKind,
   workspaceFileExtension,
 } from "../_state/file-preview";
-import {
-  detectSyntaxLanguage,
-  SYNTAX_TOKEN_CLASSES,
-  type SyntaxLanguage,
-  syntaxLanguageFromFence,
-  syntaxLanguageLabel,
-  tokenizeLine,
-  tryPrettyJson,
-} from "../_state/syntax-highlight";
 import {
   extractLegacyOfficeText,
   type OfficeDocBlock,
@@ -61,6 +53,15 @@ import {
   parseRtf,
   parseXlsx,
 } from "../_state/office-preview";
+import {
+  detectSyntaxLanguage,
+  SYNTAX_TOKEN_CLASSES,
+  type SyntaxLanguage,
+  syntaxLanguageFromFence,
+  syntaxLanguageLabel,
+  tokenizeLine,
+  tryPrettyJson,
+} from "../_state/syntax-highlight";
 
 function downloadFile(path: string) {
   api
@@ -175,7 +176,7 @@ export function WorkspaceTextPreview({
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       {!rich && (
-        <p className="text-muted-foreground border-b px-4 py-2 text-xs">
+        <p className="border-b px-4 py-2 text-muted-foreground text-xs">
           {tail
             ? t("Showing the last {shown} of {total}. Download the file to see all of it.", {
                 shown: formatBytes(tail.shown),
@@ -293,7 +294,7 @@ const markdownComponents: Components = {
   ),
   h2: ({ node, ...p }) => <h2 className="mt-5 mb-2.5 border-b pb-1.5 font-semibold text-xl tracking-tight" {...p} />,
   h3: ({ node, ...p }) => <h3 className="mt-4 mb-2 font-semibold text-base" {...p} />,
-  h4: ({ node, ...p }) => <h4 className="mt-3 mb-1.5 font-semibold text-sm text-foreground/90" {...p} />,
+  h4: ({ node, ...p }) => <h4 className="mt-3 mb-1.5 font-semibold text-foreground/90 text-sm" {...p} />,
   p: ({ node, ...p }) => <p className="my-2.5 leading-7" {...p} />,
   ul: ({ node, ...p }) => <ul className="my-2.5 list-disc space-y-1 pl-6" {...p} />,
   ol: ({ node, ...p }) => <ol className="my-2.5 list-decimal space-y-1 pl-6" {...p} />,
@@ -442,7 +443,7 @@ export function WorkspaceImagePreview({ path, size, type }: { path: string; size
   }, [path, type, tooLarge]);
 
   if (state.status === "loading") {
-    return <div className="text-muted-foreground flex flex-1 items-center justify-center text-sm">{t("Loading…")}</div>;
+    return <div className="flex flex-1 items-center justify-center text-muted-foreground text-sm">{t("Loading…")}</div>;
   }
   if (state.status === "too_large") {
     return <WorkspaceNoPreview path={path} message={t("File too large for online preview/editing.")} />;
@@ -466,11 +467,10 @@ export function WorkspaceImagePreview({ path, size, type }: { path: string; size
   );
 }
 
-type TailState =
-  | { status: "loading" }
-  | { status: "ready"; text: string; shown: number }
-  | { status: "none" }
-  | { status: "failed"; error: string };
+function tailText(bytes: Uint8Array | null) {
+  const text = bytes && decodeTail(bytes);
+  return text === null ? null : { text, shown: bytes?.byteLength ?? 0 };
+}
 
 /**
  * The end of a text file over the server's 2 MiB read limit, fetched with a
@@ -478,35 +478,30 @@ type TailState =
  * whose end looks binary gets the download prompt. Mount it with key={path}.
  */
 export function WorkspaceTailPreview({ path, size }: { path: string; size: number }) {
-  const [state, setState] = React.useState<TailState>({ status: "loading" });
+  const tailQuery = useQuery({
+    queryKey: queryKeys.workspaceTail(path, TAIL_PREVIEW_BYTES),
+    queryFn: ({ signal }) => api.workspaceTail(path, TAIL_PREVIEW_BYTES, signal),
+    select: tailText,
+  });
 
-  React.useEffect(() => {
-    const controller = new AbortController();
-    api
-      .workspaceTail(path, TAIL_PREVIEW_BYTES, controller.signal)
-      .then((bytes) => {
-        if (controller.signal.aborted) return;
-        const text = bytes && decodeTail(bytes);
-        setState(text === null ? { status: "none" } : { status: "ready", text, shown: bytes?.byteLength ?? 0 });
-      })
-      .catch((err) => {
-        if (!controller.signal.aborted) setState({ status: "failed", error: (err as Error).message });
-      });
-    return () => controller.abort();
-  }, [path]);
-
-  if (state.status === "loading") {
-    return <div className="text-muted-foreground flex flex-1 items-center justify-center text-sm">{t("Loading…")}</div>;
+  if (tailQuery.isPending) {
+    return <div className="flex flex-1 items-center justify-center text-muted-foreground text-sm">{t("Loading…")}</div>;
   }
-  if (state.status === "none") {
+  if (tailQuery.isError) {
+    return (
+      <WorkspaceNoPreview path={path} message={t("Preview failed: {error}", { error: tailQuery.error.message })} />
+    );
+  }
+  if (tailQuery.data === null) {
     return <WorkspaceNoPreview path={path} message={t("File too large for online preview/editing.")} />;
-  }
-  if (state.status === "failed") {
-    return <WorkspaceNoPreview path={path} message={t("Preview failed: {error}", { error: state.error })} />;
   }
   return (
     <>
-      <WorkspaceTextPreview content={state.text} kind="text" tail={{ shown: state.shown, total: size }} />
+      <WorkspaceTextPreview
+        content={tailQuery.data.text}
+        kind="text"
+        tail={{ shown: tailQuery.data.shown, total: size }}
+      />
       <DownloadBar path={path} />
     </>
   );
@@ -623,7 +618,7 @@ function OfficeDocumentBody({ doc }: { doc: OfficeDocument }) {
                             <td
                               // biome-ignore lint/suspicious/noArrayIndexKey: static cell index in parsed table.
                               key={cIdx}
-                              className="border-r px-3 py-1.5 align-top whitespace-pre-wrap last:border-r-0"
+                              className="whitespace-pre-wrap border-r px-3 py-1.5 align-top last:border-r-0"
                             >
                               {cell}
                             </td>
@@ -936,7 +931,7 @@ export function WorkspacePresentationPreview({ path, size, type }: { path: strin
                 <ul className="space-y-1.5 text-sm">
                   {slide.paragraphs.map((p, idx) => (
                     // biome-ignore lint/suspicious/noArrayIndexKey: static paragraph order inside slide.
-                    <li key={idx} className="leading-relaxed text-foreground/90">
+                    <li key={idx} className="text-foreground/90 leading-relaxed">
                       {p}
                     </li>
                   ))}
