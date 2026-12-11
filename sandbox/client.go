@@ -23,11 +23,23 @@ type Client struct {
 
 // NewClient constructs a runner client. Ambient HTTP_PROXY is explicitly disabled
 // (Proxy: nil) so panel->runner calls on runner-net are never proxied.
+//
+// DisableKeepAlives is deliberate, not a missed optimization: an exec response
+// can legitimately run past the read cap below (#1191). If that ever happens,
+// the unread tail of resp.Body is not guaranteed to be fully drained before
+// resp.Body.Close() returns the connection to the idle pool, and the next
+// request reusing that same connection then reads the stale tail as its own
+// status line and headers - observed as worker output ("'sqlite_version'")
+// corrupting a later request's HTTP framing, and as net/http transport fatals
+// (concurrent map writes in readMIMEHeader, nil persistConn, etc.) from two
+// requests' state becoming entangled on one physical connection. Concurrent
+// exec calls to the same runner made this routine rather than theoretical.
+// Panel<->runner is a local docker-network hop (see docs/SANDBOX.md), so a
+// fresh TCP connection per call costs nothing worth trading for that risk.
 func NewClient(baseURL, token string) *Client {
 	tr := &http.Transport{
 		Proxy:                 nil,
-		MaxIdleConns:          16,
-		IdleConnTimeout:       60 * time.Second,
+		DisableKeepAlives:     true,
 		ResponseHeaderTimeout: 0, // exec calls can run up to MaxTimeoutMS
 	}
 	return &Client{
@@ -132,13 +144,26 @@ func (c *Client) doOnce(ctx context.Context, method, path string, raw []byte, ou
 	}
 	defer resp.Body.Close()
 
-	// Cap error/JSON reads to 4 MiB (ExecResponse carries <= 2 MiB of stdout+stderr + JSON overhead).
-	respRaw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	// Cap error/JSON reads to 16 MiB. ExecResponse carries <= 2 MiB of raw
+	// stdout+stderr (MaxOutputBytes, one stream each), but encoding/json
+	// escapes a control or invalid-UTF-8 byte as \u00XX (6 bytes): output
+	// that is mostly such bytes - routine for a security-testing workload,
+	// not a corner case - can encode several times larger than its raw size.
+	// respLimit is one byte over the cap: reading exactly respLimit bytes
+	// means the real body did not fit, so it is rejected below instead of
+	// being silently truncated and either fed to json.Unmarshal as if
+	// complete or (with keep-alives on) left undrained for the next request
+	// on a reused connection to misread as its own response (#1191).
+	const respLimit = 16<<20 + 1
+	respRaw, err := io.ReadAll(io.LimitReader(resp.Body, respLimit))
 	if err != nil {
 		if ctx.Err() != nil {
 			return fmt.Errorf("runner response canceled: %w", ctx.Err())
 		}
 		return fmt.Errorf("%w: read response: %v", ErrRunnerUnavailable, err)
+	}
+	if len(respRaw) >= respLimit {
+		return fmt.Errorf("%w: runner response exceeded the %d byte safety cap", ErrRunnerUnavailable, respLimit-1)
 	}
 	if resp.StatusCode >= 400 {
 		msg := strings.TrimSpace(string(respRaw))
