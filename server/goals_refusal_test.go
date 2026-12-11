@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
 )
 
@@ -54,10 +55,9 @@ func TestGoalRefusalFallbackFromBoundProfileToGlobal(t *testing.T) {
 	}
 
 	boundProv, globalProv := &scriptedLLMProvider{}, &scriptedLLMProvider{}
-	s := &Server{m: m, provByProfile: map[int64]*provEntry{
-		boundID:  {prov: boundProv},
-		globalID: {prov: globalProv},
-	}}
+	s := &Server{m: m, provCache: newLLMProviderCache()}
+	s.provCache.seed(boundID, boundProv, agent.Config{})
+	s.provCache.seed(globalID, globalProv, agent.Config{})
 	s.llmOn, s.llmProv, s.llmHealthProfileID = true, globalProv, globalID
 	current := &taskLLMRuntime{s: s, taskID: task.ID, agentKey: "goals"}
 
