@@ -44,6 +44,15 @@ type DockerConfig struct {
 	// upstream, per-request DNS overhead can exceed the egress proxy's
 	// resolve budget; explicit servers keep it low.
 	TaskDNS []string
+
+	// WorkerKVM hands /dev/kvm to the task worker so an Android emulator runs
+	// with hardware acceleration instead of TCG. Off by default: the device
+	// lets the agent create virtual machines, which widens the sandbox.
+	WorkerKVM bool
+	// WorkerKVMGID is the group of /dev/kvm on the host (usually root:kvm 0660).
+	// The worker runs as uid 10001, so it needs this supplementary group to open
+	// the device. 0 adds no group.
+	WorkerKVMGID int
 }
 
 type taskContainers struct {
@@ -949,6 +958,14 @@ func (b *DockerBackend) ensureTaskState(ctx context.Context, tc *taskContainers,
 				"NetworkMode": netName,
 			},
 		}
+		if b.cfg.WorkerKVM {
+			hc := workerSpec["HostConfig"].(map[string]any)
+			devices, groups := workerKVMSpec(b.cfg.WorkerKVMGID)
+			hc["Devices"] = devices
+			if len(groups) > 0 {
+				hc["GroupAdd"] = groups
+			}
+		}
 		wid, err := b.createContainer(ctx, workerName, workerSpec)
 		if err != nil {
 			return nil, err
@@ -961,6 +978,21 @@ func (b *DockerBackend) ensureTaskState(ctx context.Context, tc *taskContainers,
 	}
 
 	return tc, nil
+}
+
+// workerKVMSpec returns the HostConfig entries that hand /dev/kvm to a worker.
+// The group matters: the device is root:kvm 0660 on the host and the worker
+// runs as uid 10001, so without the supplementary group open() fails.
+func workerKVMSpec(gid int) (devices []map[string]string, groups []string) {
+	devices = []map[string]string{{
+		"PathOnHost":        "/dev/kvm",
+		"PathInContainer":   "/dev/kvm",
+		"CgroupPermissions": "rwm",
+	}}
+	if gid > 0 {
+		groups = []string{strconv.Itoa(gid)}
+	}
+	return devices, groups
 }
 
 // ensureWorkerStarted runs under the task lifecycle lock. Clear a stale ID only
