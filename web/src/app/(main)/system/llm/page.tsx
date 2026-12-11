@@ -1059,7 +1059,7 @@ function ProfileSheet({
             </div>
             <Select
               value={format === "openai-responses" ? cyberAccessProgram : NONE}
-              onValueChange={(v) => setField({ cyberAccessProgram: v })}
+              onValueChange={(v) => dispatch({ type: "formFieldChanged", patch: { cyberAccessProgram: v } })}
               disabled={format !== "openai-responses"}
             >
               <SelectTrigger className="w-52 shrink-0">

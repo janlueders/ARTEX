@@ -3693,7 +3693,7 @@ function CreateTaskSheet({
                       id="task-turbo"
                       aria-describedby="task-turbo-note"
                       checked={turbo}
-                      onCheckedChange={(checked) => setField({ turbo: checked })}
+                      onCheckedChange={(checked) => dispatch({ type: "formFieldChanged", patch: { turbo: !!checked } })}
                     />
                     <Label htmlFor="task-turbo">{t("Turbo mode (accept approvals automatically)")}</Label>
                   </div>
