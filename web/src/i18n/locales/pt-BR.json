@@ -2951,5 +2951,16 @@
   "Task progress": "Progresso das tarefas",
   "Off (findings only)": "Desligado (apenas vulnerabilidades)",
   "Milestones: task running / finished": "Marcos: tarefa em execução / concluída",
-  "Verbose: milestones + every finished intent": "Detalhado: marcos + cada intenção concluída"
+  "Verbose: milestones + every finished intent": "Detalhado: marcos + cada intenção concluída",
+  "Traffic retention": "Retenção de tráfego",
+  "Delete recorded HTTP traffic older than the retention window to bound disk growth. Findings keep their bound evidence copies. 0 keeps traffic forever.": "Exclui o tráfego HTTP registrado mais antigo que a janela de retenção para limitar o crescimento do disco. Os achados mantêm suas cópias de evidências vinculadas. 0 mantém o tráfego para sempre.",
+  "Retention (days)": "Retenção (dias)",
+  "Prune now": "Limpar agora",
+  "Prune now uses the saved retention window.": "Limpar agora usa a janela de retenção salva.",
+  "Retention must be a whole number of days (0 keeps traffic forever)": "A retenção deve ser um número inteiro de dias (0 mantém o tráfego para sempre)",
+  "Traffic retention disabled; recorded traffic is kept forever": "Retenção de tráfego desativada; o tráfego registrado é mantido para sempre",
+  "Traffic older than {days} days will be deleted": "Tráfego com mais de {days} dias será excluído",
+  "Deleted {count} traffic records older than the retention window": "{count} registros de tráfego mais antigos que a janela de retenção excluídos",
+  "Prune failed: {error}": "Falha na limpeza: {error}",
+  "Pruning…": "Limpando…"
 }

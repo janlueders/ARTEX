@@ -2951,5 +2951,16 @@
   "Task progress": "Tiến độ tác vụ",
   "Off (findings only)": "Tắt (chỉ lỗ hổng)",
   "Milestones: task running / finished": "Mốc: tác vụ đang chạy / kết thúc",
-  "Verbose: milestones + every finished intent": "Chi tiết: các mốc + mỗi ý định hoàn tất"
+  "Verbose: milestones + every finished intent": "Chi tiết: các mốc + mỗi ý định hoàn tất",
+  "Traffic retention": "Lưu giữ lưu lượng",
+  "Delete recorded HTTP traffic older than the retention window to bound disk growth. Findings keep their bound evidence copies. 0 keeps traffic forever.": "Xóa lưu lượng HTTP đã ghi cũ hơn cửa sổ lưu giữ để giới hạn tăng dung lượng đĩa. Các phát hiện giữ bản sao bằng chứng đã liên kết. 0 giữ lưu lượng mãi mãi.",
+  "Retention (days)": "Lưu giữ (ngày)",
+  "Prune now": "Dọn ngay",
+  "Prune now uses the saved retention window.": "Dọn ngay dùng cửa sổ lưu giữ đã lưu.",
+  "Retention must be a whole number of days (0 keeps traffic forever)": "Thời gian lưu giữ phải là số ngày nguyên (0 giữ lưu lượng mãi mãi)",
+  "Traffic retention disabled; recorded traffic is kept forever": "Đã tắt lưu giữ lưu lượng; lưu lượng đã ghi được giữ mãi mãi",
+  "Traffic older than {days} days will be deleted": "Lưu lượng cũ hơn {days} ngày sẽ bị xóa",
+  "Deleted {count} traffic records older than the retention window": "Đã xóa {count} bản ghi lưu lượng cũ hơn cửa sổ lưu giữ",
+  "Prune failed: {error}": "Dọn thất bại: {error}",
+  "Pruning…": "Đang dọn…"
 }
