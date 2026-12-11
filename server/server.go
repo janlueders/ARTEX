@@ -29,6 +29,7 @@ import (
 	"github.com/Autumn-27/artex/archivestore"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/egress"
+	"github.com/Autumn-27/artex/intelcache"
 	"github.com/Autumn-27/artex/intercept"
 	"github.com/Autumn-27/artex/llmpolicy"
 	"github.com/Autumn-27/artex/llmpool"
@@ -70,6 +71,10 @@ type Server struct {
 	chatBridges *chatBridgeRunner // inbound chat bridges (issue #5); nil without PostgreSQL
 	qai         *qai.Engine
 	qrt         *qaiqrt.Engine
+	ragEngine   *ragEngine
+	semCache    *intelcache.SemanticCache
+	semLoaded   bool
+	promptStat  intelcache.PromptStats
 
 	// browser is the shared Chromium the operator can watch and take over
 	// (sharedbrowser.go); nil when turned off (-shared-browser=false).
@@ -839,6 +844,8 @@ func (s *Server) chatAgentRef() *agent.ChatAgent {
 func (s *Server) apiRoutes() *apiMux {
 	mux := newAPIMux()
 	s.registerSideRoutes(mux)
+	s.registerTokenIntelligence(mux)
+	s.registerOpsecUeba(mux)
 	s.registerSharedBrowserRoutes(mux)
 
 	// Auth routes — exempt from JWT check (handled in requireAuth)

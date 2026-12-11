@@ -65,6 +65,8 @@ func (s *Server) hostTools() ([]actool.CoreTool, map[string][]string) {
 		tools = append(tools, s.qai.Tools()...) // QUARTEX quantum tools
 	}
 	tools = append(tools, s.qrtHostTools()...) // QUARTEX-QRT crypto migration tools
+	tools = append(tools, s.tokenIntelligenceTools()...)
+	tools = append(tools, s.opsecUebaTools()...)
 	custom, err := s.customTools()
 	if err != nil {
 		log.Printf("[custom-tool] load failed: %v", err)
