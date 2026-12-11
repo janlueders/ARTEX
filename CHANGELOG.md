@@ -4,6 +4,11 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Added
+
+- Added a scoped API security toolset: `artex-authz-matrix` performs operator-authored role-differential checks; Schemathesis runs bounded OpenAPI fuzz tests; Interactsh collects OAST callbacks with a report correlator that omits raw requests, responses and source addresses. Added local fixture tests and CI coverage for the new commands.
+- Added an optional `security-tools` worker image with pinned ZAP 2.17.1 and hash-locked Prowler 5.52.0. ZAP includes authenticated passive and explicitly bounded active plans; the image build checks both plans. Prowler cloud assessments remain operator-run because worker processes do not receive cloud credentials.
+
 ### Security
 
 - **A callback receipt or a loader beacon cannot verify a finding** (#766). `assessFindingVerification` marked a finding verified when the agent's quote appeared in a bound response body, so a callback HTTP 201 whose body contained the quote, or a JSON object of only hostname, user, working directory, environment names and parent command lines, counted as proof. After the quote is found, a proof set whose responses are all 201, 202 or 204 stays unverified: that status is a receipt that the server accepted a request, not execution. A 200 beside a 201 is not a receipt and is still judged by the quote. A bound body that is a JSON object of only those beacon fields also stays unverified. A 200 whose body has any other key, or is not that JSON, is unchanged.

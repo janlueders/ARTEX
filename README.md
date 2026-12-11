@@ -557,6 +557,14 @@ For remote MCP you can choose `http` (Streamable HTTP) or `sse` (legacy SSE) in 
 Legacy SSE servers usually establish the event stream with `GET /sse` and receive JSON-RPC over
 `/message?sessionId=...`; configure the URL as `/sse` and send `Authorization: Bearer <token>`.
 
+### API and cloud security testing
+
+The default task worker includes a role-based API authorization matrix, bounded
+OpenAPI fuzzing with Schemathesis, and Interactsh callback correlation. An
+optional worker image adds authenticated ZAP DAST and Prowler. See
+[`docs/SANDBOX.md`](docs/SANDBOX.md) for image setup and credential boundaries,
+and the relevant skills under [`skills/`](skills/).
+
 ### Optional: Ghidra static binary analysis
 
 An optional sidecar adds Ghidra's `analyzeHeadless` behind the built-in `ghidra_*` tools and the

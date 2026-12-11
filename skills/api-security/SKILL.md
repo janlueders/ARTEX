@@ -55,6 +55,30 @@ BOLA, object level:
 - [ ] enumerate UUIDs harvested from other responses.
 - [ ] substitute usernames or emails in paths and bodies.
 - [ ] two-session replay: user A's session requesting user B's objects. When available, use `diff_identity` with the two recorded traffic IDs to compare responses. Establish the test identities, resource ownership and expected permissions separately; matching HTTP 200 responses or similar bodies alone do not prove BOLA. Burp Autorize or a manual response diff remains an option.
+- For a bounded, repeatable read-only matrix, use `artex-authz-matrix matrix.json`. Define the exact approved origins, named auth profiles, request cases and expected allow/deny profiles in the JSON file. Put each profile's JSON header map in an `ARTEX_AUTH_*` environment variable; never put tokens in the matrix or report. The script makes one request per case/profile, does not follow redirects, caps response reads, writes only redacted status/size/hash evidence, and rejects out-of-scope origins. Start with `GET`/`HEAD`; write checks require `--allow-write` and `safe_mutation: true`, and `DELETE` is unsupported.
+
+Example matrix (replace the example origin and paths with the authorized target and use test accounts/data):
+
+```json
+{
+  "scope_origins": ["https://app.example.test"],
+  "profiles": [
+    {"name": "alice", "headers_env": "ARTEX_AUTH_ALICE"},
+    {"name": "bob", "headers_env": "ARTEX_AUTH_BOB"}
+  ],
+  "cases": [
+    {
+      "id": "alice-reads-own-record",
+      "method": "GET",
+      "url": "https://app.example.test/api/users/alice-test-id",
+      "allow": ["alice"],
+      "deny": ["bob"]
+    }
+  ]
+}
+```
+
+For example, set `ARTEX_AUTH_ALICE='{"Authorization":"Bearer <test-token>"}'` and the equivalent `ARTEX_AUTH_BOB` value in the shell before running the script. Keep those values out of command history and transcripts; use the platform's secret injection when available. Review each reported mismatch against the response evidence and the intended policy before reporting a vulnerability.
 
 BFLA, function level:
 
@@ -120,6 +144,7 @@ BFLA, function level:
 | Tool | Use | Notes |
 |---|---|---|
 | curl + jq | request replay and diffing | always available |
+| `authz_matrix.py` | bounded, redacted allow/deny replay across auth profiles | exact origins and expected profile policy are required |
 | jwt_tool | JWT attack automation | pip-installable; verify before use |
 | ffuf, kiterunner | endpoint brute force | bundled lists at `/opt/wordlists/` in the image (`./wordlists/` locally): `common.txt` for content discovery, `api.txt` for API paths, `subdomains.txt` for vhost fuzz, `params.txt` for `?FUZZ=`; larger community tiers (`./wordlists/upstream/*.txt`) require an operator to run `wordlists/fetch-seclists.sh` (`--small`/`--medium`/`--full`) on the host beforehand — do not invoke `fetch-seclists.sh` from inside the container (`/opt/wordlists` is root-owned and not writable by uid 10001) |
 | Burp Autorize, AuthMatrix | two-session authorization diffing | only where a Burp instance exists |
