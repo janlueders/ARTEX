@@ -14,8 +14,21 @@ import (
 // coverage-only tool: dropped from the tool list when the task's coverage_enabled
 // is false, and its handler refuses to write in that case. Missing evidence or
 // reason is accepted and surfaced as a gap (warn, do not block).
+//
+// writeRawTool (not writeTool): the published schema advertises discovered,
+// nested_paths, parameters_tested, method_matrix and static_docs_js_reviewed
+// as string arrays, but a worker sometimes sends a single string for one of
+// them instead of a one-element array. DiscoveryWordlistRun's and
+// DiscoveryArtifact's UnmarshalJSON (agent/discovery_gate.go) already accept
+// either shape via flexStrings - but only once the call reaches this handler.
+// With writeTool, the harness's own schema check rejects a bare string before
+// that leniency ever runs, because it enforces the advertised "type":"array"
+// literally (#1197). Skipping that check costs nothing here: RecordCoverage's
+// normalizeCoverageEntry (db/coverage_ledger.go) independently re-validates
+// every field writeTool's check was providing (required, outcome enum,
+// length limits), whatever the caller.
 func (t *ToolSet) recordCoverage() actool.CoreTool {
-	return writeTool(
+	return writeRawTool(
 		"record_coverage",
 		"Record what you examined on a surface for one risk class (use the goal's vulnclass as risk_area when it applies), including negative results, so an absent finding is never read as a clean target.",
 		recordCoverageSchema(),

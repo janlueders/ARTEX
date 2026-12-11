@@ -140,3 +140,58 @@ func TestRecordCoverageSchemaRejectsKnownBadArguments(t *testing.T) {
 		}
 	}
 }
+
+// TestRecordCoverageAcceptsRawInput verifies the fix for #1197: a worker
+// sometimes sends a single string instead of a one-element array for a
+// discovery_artifact list field (discovered, nested_paths, parameters_tested,
+// method_matrix, static_docs_js_reviewed). The published schema advertises
+// these as string arrays (TestRecordCoveragePublishedContract) and the
+// harness's own schema check enforces that literally - so record_coverage
+// must opt out of that check (AcceptsRawInput) for its existing flexStrings
+// leniency (agent/discovery_gate.go) to ever run; otherwise the call never
+// reaches the handler at all.
+func TestRecordCoverageAcceptsRawInput(t *testing.T) {
+	d := testDB(t)
+	t.Cleanup(func() { _ = d.Close() })
+	task, err := d.CreateTaskWithOptions("coverage-raw-input", "local fixture", db.TaskCreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = d.DeleteTask(task.ID) })
+	ts := NewToolSet(d.Exploration(task.ExplorationID), "worker-1")
+	ts.SetTaskID(task.ID)
+	ts.SetAssetStore(d.Assets(), d.Companies())
+	tool := ts.recordCoverage()
+
+	if raw, ok := tool.(interface{ AcceptsRawInput() bool }); !ok || !raw.AcceptsRawInput() {
+		t.Fatalf("record_coverage must report AcceptsRawInput() == true, got ok=%v", ok)
+	}
+
+	// A bare string for a list field: the published schema says array, and
+	// actool.ValidateInput (what the harness runs for a tool that does not
+	// opt out) rejects it outright - this is the exact shape ValidateInput
+	// would refuse, proving the opt-out is what lets it reach the handler.
+	input := `{"surface":"/api","risk_area":"route_discovery","outcome":"no_issue_found","discovery_artifact":{"wordlist_run":{"wordlist":"routes.txt","entries_tested":50,"discovered":"/login"},"nested_paths":"/api/v1","parameters_tested":["id"],"method_matrix":["GET /api: 404"],"static_docs_js_reviewed":["app.js"]}}`
+	if err := actool.ValidateInput(tool.InputSchema(), json.RawMessage(input)); err == nil {
+		t.Fatal("expected ValidateInput to reject a bare string for an array field, got no error")
+	}
+	if r := callGuardTool(t, tool, input); r.IsError {
+		t.Fatalf("handler rejected a single-string list field: %s", r.Flatten())
+	}
+	ledger, err := d.Assets().CoverageLedger(task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ledger.Entries) != 1 || ledger.Entries[0].Surface != "/api" {
+		t.Fatalf("coverage entry not recorded: %+v", ledger.Entries)
+	}
+
+	// A genuinely wrong shape (a number, not a string or an array) must still
+	// be rejected by the handler: the fix widens string-or-array, not "accept
+	// anything" - flexStrings.UnmarshalJSON (agent/discovery_gate.go) rejects
+	// a type that is neither.
+	badInput := strings.Replace(input, `"discovered":"/login"`, `"discovered":0`, 1)
+	if r := callGuardTool(t, tool, badInput); !r.IsError {
+		t.Fatal("handler accepted a numeric value for a list field, want a rejection")
+	}
+}
