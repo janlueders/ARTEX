@@ -1000,6 +1000,9 @@ export const api = {
       rewritten?: string;
       respMin?: string;
       respMax?: string;
+      /** Inclusive RFC 3339 capture bounds. */
+      since?: string;
+      until?: string;
       sort?: string;
       order?: string;
       company?: number | null;
@@ -1016,6 +1019,8 @@ export const api = {
         (opts.rewritten && opts.rewritten !== "all" ? `&rewritten=${encodeURIComponent(opts.rewritten)}` : "") +
         (opts.respMin ? `&resp_min=${encodeURIComponent(opts.respMin)}` : "") +
         (opts.respMax ? `&resp_max=${encodeURIComponent(opts.respMax)}` : "") +
+        (opts.since ? `&since=${encodeURIComponent(opts.since)}` : "") +
+        (opts.until ? `&until=${encodeURIComponent(opts.until)}` : "") +
         (opts.sort ? `&sort=${encodeURIComponent(opts.sort)}` : "") +
         (opts.order ? `&order=${encodeURIComponent(opts.order)}` : "") +
         (opts.company ? `&company=${opts.company}` : ""),
@@ -1064,6 +1069,9 @@ export const api = {
       rewritten?: string;
       respMin?: string;
       respMax?: string;
+      /** Inclusive RFC 3339 capture bounds. */
+      since?: string;
+      until?: string;
     } = {},
   ): Promise<TrafficHARExportMeta> => {
     if (MOCK) throw new Error(t("HAR export is not available in mock mode"));
@@ -1077,6 +1085,8 @@ export const api = {
     if (opts.rewritten && opts.rewritten !== "all") qs.set("rewritten", opts.rewritten);
     if (opts.respMin) qs.set("resp_min", opts.respMin);
     if (opts.respMax) qs.set("resp_max", opts.respMax);
+    if (opts.since) qs.set("since", opts.since);
+    if (opts.until) qs.set("until", opts.until);
     const suffix = qs.toString();
     const r = await apiFetch(`/traffic/export/har${suffix ? `?${suffix}` : ""}`);
     if (!r.ok) {
@@ -1280,6 +1290,7 @@ export const api = {
     user_agent = "", // non-empty = the test overrides the User-Agent header with this value
     custom_headers = "",
     max_tokens_field?: string, // ""=max_tokens | "max_completion_tokens"; omitted = the stored profile's choice
+    cyber_access_program = "",
     affinity?: Pick<LLMProfile, "session_header_mode" | "session_recovery_mode" | "prompt_cache_key_mode">,
   ) =>
     // reply = the model's actual reply (truncated); the backend marks a profile that replies with nothing as failed
@@ -1304,6 +1315,7 @@ export const api = {
       user_agent,
       custom_headers,
       max_tokens_field,
+      cyber_access_program,
       ...affinity,
     }),
   llmProfiles: () => get<{ profiles: LLMProfile[] }>("/llm/profiles").then((r) => arr(r.profiles)),
@@ -1330,6 +1342,7 @@ export const api = {
     streaming?: boolean; // true (default) = streaming | false = non-streaming
     max_tokens?: number; // output cap per reply; 0 = not sent, the server default decides
     max_tokens_field?: string; // ""=max_tokens (default) | "max_completion_tokens" (openai format only)
+    cyber_access_program?: string; // Responses API: standard | daybreak_blue | daybreak_red
     session_header_mode?: LLMProfile["session_header_mode"];
     session_recovery_mode?: LLMProfile["session_recovery_mode"];
     prompt_cache_key_mode?: LLMProfile["prompt_cache_key_mode"];

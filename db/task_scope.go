@@ -49,16 +49,18 @@ func stripHostPort(v string) string {
 }
 
 // ipToHostCIDR turns a bare IP into its single-host CIDR (/32 or /128). "" if invalid.
+// The address is written in canonical form: an IPv4-mapped IPv6 address as its
+// IPv4 address, IPv6 in lower case and compressed. The cidr cast rejects a v4
+// prefix length on an IPv6 spelling, and one network must have one key.
 func ipToHostCIDR(ip string) string {
-	ip = strings.TrimSpace(ip)
-	p := net.ParseIP(ip)
+	p := net.ParseIP(strings.TrimSpace(ip))
 	if p == nil {
 		return ""
 	}
-	if p.To4() != nil {
-		return ip + "/32"
+	if v4 := p.To4(); v4 != nil {
+		return v4.String() + "/32"
 	}
-	return ip + "/128"
+	return p.String() + "/128"
 }
 
 // upsertTaskScope inserts one scope row idempotently (uq_task_scope). A duplicate is
@@ -245,17 +247,31 @@ func (s *AssetStore) addScopeInternal(taskID int64, kind, value, reason, source 
 		v := value
 		if !strings.Contains(v, "/") {
 			v = ipToHostCIDR(stripHostPort(v))
-			ts.Kind = "ip"
-		} else {
-			ts.Kind = "cidr"
 		}
 		if v == "" {
 			return ts, fmt.Errorf("invalid ip/cidr: %s", value)
 		}
-		if _, _, err := net.ParseCIDR(v); err != nil {
+		_, ipnet, err := net.ParseCIDR(v)
+		if err != nil {
 			return ts, fmt.Errorf("invalid ip/cidr: %s", value)
 		}
-		ts.Net = v
+		// Classify by prefix length, not by the presence of "/": a single-host
+		// prefix (/32 or /128) is kind "ip", anything wider is "cidr". The agent
+		// path stores a single host as kind "ip" (ipToHostCIDR always adds /32),
+		// so an operator approving that same host — which arrives here as
+		// "147.0.0.1/32" and would otherwise be misclassified as "cidr" — must
+		// land on the same kind, or the upsert's ON CONFLICT (which keys on kind)
+		// inserts a duplicate instead of promoting the pending row, and the
+		// scope-approval banner never clears.
+		if ones, bits := ipnet.Mask.Size(); ones == bits {
+			ts.Kind = "ip"
+		} else {
+			ts.Kind = "cidr"
+		}
+		// Store the network, not the value as typed: the cidr cast rejects
+		// host bits right of the mask (192.168.1.10/24), as company scope
+		// already handles it.
+		ts.Net = ipnet.String()
 	case "icp", "keyword":
 		parsed, err := ParseScopeInput(ScopeInput{Kind: kind, Value: value})
 		if err != nil {

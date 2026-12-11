@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
 	"log/slog"
 	"mime"
 	"net"
@@ -34,7 +33,6 @@ import (
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/intercept"
 	"github.com/Autumn-27/artex/notify"
-	"github.com/Autumn-27/artex/sandbox"
 	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/skill"
 )
@@ -271,13 +269,10 @@ func (s *Server) pgDeleteTask(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusConflict, err.Error())
 		return
 	}
-	if s.sandboxClient != nil && s.sandboxMode == sandbox.ModeRequired {
-		dctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
-		_, derr := s.sandboxClient.Delete(dctx, id)
-		cancel()
-		if derr != nil && !errors.Is(derr, sandbox.ErrNotFound) {
-			log.Printf("[sandbox] delete task %s container resources: %v", id, derr)
-		}
+	if err := s.releaseTaskSandbox(r.Context(), id); err != nil {
+		slog.Warn("[task-delete] sandbox cleanup failed", "task_id", id, "err", err)
+		writeErr(w, http.StatusServiceUnavailable, "sandbox cleanup failed; retry task deletion when the runner is available")
+		return
 	}
 	result, err := s.m.DeleteTask(id, opts)
 	if err != nil {
@@ -2146,6 +2141,7 @@ func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
 		CustomHeaders       string  `json:"custom_headers"`
 		ClearCustomHeaders  bool    `json:"clear_custom_headers"`
 		Streaming           *bool   `json:"streaming"`
+		CyberAccessProgram  *string `json:"cyber_access_program"`
 		// Prices shadow the embedded fields so an omitted one keeps the stored
 		// value instead of resetting it to 0 (every save rewrites all four).
 		PriceInputPerM      *float64 `json:"price_input_per_m"`
@@ -2171,6 +2167,11 @@ func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, 404, "LLM profile not found")
 			return
 		}
+	}
+	if body.CyberAccessProgram != nil {
+		p.CyberAccessProgram = *body.CyberAccessProgram
+	} else if stored != nil {
+		p.CyberAccessProgram = stored.CyberAccessProgram
 	}
 	key, opts, affinityErr := resolveAffinityInput(affinityInput{body.SessionHeaderKey, body.SessionHeaderMode, body.SessionRecoveryMode, body.PromptCacheKeyMode}, stored)
 	if affinityErr != nil {
@@ -2259,6 +2260,13 @@ func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
 	price(body.PriceCacheWritePerM, &p.PriceCacheWritePerM, old.PriceCacheWritePerM)
 	if p.Format != "openai" || p.MaxTokensField != llm.MaxTokensFieldCompletion {
 		p.MaxTokensField = ""
+	}
+	p.CyberAccessProgram = strings.ToLower(strings.TrimSpace(p.CyberAccessProgram))
+	if p.Format != "openai-responses" {
+		p.CyberAccessProgram = ""
+	} else if p.CyberAccessProgram != "" && p.CyberAccessProgram != "standard" && p.CyberAccessProgram != "daybreak_blue" && p.CyberAccessProgram != "daybreak_red" {
+		writeErr(w, 400, "cyber_access_program must be standard, daybreak_blue, daybreak_red, or empty")
+		return
 	}
 	// Custom User-Agent: trim and reject control characters / over-long values so a
 	// bad value can never inject a header or bloat every request. "" = no override.

@@ -17,6 +17,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"golang.org/x/net/http/httpguts"
 )
 
 // Replay sends an edited HTTP request through the local recording proxy, so the
@@ -119,6 +121,8 @@ type ReplayResult struct {
 	// Recorded reports whether the proxy records this exchange: false for an
 	// https host the proxy tunnels without interception (passthrough).
 	Recorded bool
+	// ExchangeID is the recorded exchange identifier when Recorded is true.
+	ExchangeID string
 }
 
 // replayDropped are the headers the client must not send as given: hop-by-hop
@@ -147,25 +151,22 @@ func (t *Traffic) replayRecorded(scheme, host string) bool {
 	return !t.tunneling(hostOnly(host))
 }
 
-func replayInvalid(format string, args ...any) error {
-	return fmt.Errorf("%w: %s", ErrReplayInvalid, fmt.Sprintf(format, args...))
-}
-
-// validHeaderName reports whether name is an RFC 9110 field name (a token).
-func validHeaderName(name string) bool {
-	if name == "" {
+// WillRecord reports whether the recording proxy will intercept and store an
+// exchange for rawURL (false for invalid/non-HTTP URLs or HTTPS hosts currently
+// marked for passthrough tunneling).
+func (t *Traffic) WillRecord(rawURL string) bool {
+	if t == nil {
 		return false
 	}
-	for i := 0; i < len(name); i++ {
-		c := name[i]
-		switch {
-		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9':
-		case strings.IndexByte("!#$%&'*+-.^_`|~", c) >= 0:
-		default:
-			return false
-		}
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.Hostname() == "" {
+		return false
 	}
-	return true
+	return t.replayRecorded(u.Scheme, u.Host)
+}
+
+func replayInvalid(format string, args ...any) error {
+	return fmt.Errorf("%w: %s", ErrReplayInvalid, fmt.Sprintf(format, args...))
 }
 
 // Replay sends req through the recording proxy and returns the response. The
@@ -181,7 +182,7 @@ func (t *Traffic) Replay(ctx context.Context, req ReplayRequest) (ReplayResult, 
 	if method == "" || strings.EqualFold(method, http.MethodConnect) {
 		return ReplayResult{}, replayInvalid("method must be set and cannot be CONNECT")
 	}
-	if !validHeaderName(method) {
+	if !httpguts.ValidHeaderFieldName(method) {
 		return ReplayResult{}, replayInvalid("method %q is not a valid token", method)
 	}
 	target, err := url.Parse(strings.TrimSpace(req.URL))
@@ -221,7 +222,7 @@ func (t *Traffic) Replay(ctx context.Context, req ReplayRequest) (ReplayResult, 
 	host := ""
 	for _, h := range req.Headers {
 		name := strings.TrimSpace(h.Name)
-		if !validHeaderName(name) {
+		if !httpguts.ValidHeaderFieldName(name) {
 			return ReplayResult{}, replayInvalid("invalid header name %q", h.Name)
 		}
 		if strings.ContainsAny(h.Value, "\r\n\x00") {
@@ -275,7 +276,8 @@ func (t *Traffic) Replay(ctx context.Context, req ReplayRequest) (ReplayResult, 
 		httpReq.Host = host
 	}
 
-	if !req.ApplyRules && t.replayRecorded(target.Scheme, target.Host) {
+	recordedBefore := t.replayRecorded(target.Scheme, target.Host)
+	if !req.ApplyRules && recordedBefore {
 		nonce, err := registerReplayNonce()
 		if err != nil {
 			return ReplayResult{}, err
@@ -285,6 +287,14 @@ func (t *Traffic) Replay(ctx context.Context, req ReplayRequest) (ReplayResult, 
 	}
 
 	start := time.Now()
+	startTS := start.Unix()
+	var prevID string
+	if recordedBefore && t.db != nil {
+		_ = t.db.QueryRow(
+			`SELECT id FROM exchanges WHERE host = ? AND method = ? ORDER BY ts DESC, id DESC LIMIT 1`,
+			target.Hostname(), method,
+		).Scan(&prevID)
+	}
 	resp, err := client.Do(httpReq)
 	if err != nil {
 		// errors.Is(err, context.DeadlineExceeded) stays true through *url.Error.
@@ -313,7 +323,59 @@ func (t *Traffic) Replay(ctx context.Context, req ReplayRequest) (ReplayResult, 
 	}
 	res.DurationMS = time.Since(start).Milliseconds()
 	res.Raw = fmt.Sprintf("%s %s\n%s\n%s", resp.Proto, resp.Status, headerLines(resp.Header), data)
+	if res.Recorded {
+		res.ExchangeID = t.findRecordedExchangeID(ctx, target.Hostname(), method, target.String(), target.EscapedPath(), startTS, prevID)
+	}
 	return res, nil
+}
+
+// findRecordedExchangeID looks up the exchange written by the recording proxy
+// for a just-completed Replay call. It polls briefly in case SQLite visibility
+// lags slightly behind the HTTP response flush.
+func (t *Traffic) findRecordedExchangeID(ctx context.Context, host, method, rawURL, escapedPath string, sinceTS int64, prevID string) string {
+	if t == nil || t.db == nil {
+		return ""
+	}
+	pathLike := "%" + escapedPath + "%"
+	queryOnce := func() string {
+		var id string
+		err := t.db.QueryRow(
+			`SELECT id FROM exchanges WHERE host = ? AND method = ? AND url = ? AND ts >= ? AND id != ? ORDER BY ts DESC, id DESC LIMIT 1`,
+			host, method, rawURL, sinceTS, prevID,
+		).Scan(&id)
+		if err == nil && id != "" {
+			return id
+		}
+		if escapedPath != "" {
+			err = t.db.QueryRow(
+				`SELECT id FROM exchanges WHERE host = ? AND method = ? AND ts >= ? AND id != ? AND url LIKE ? ORDER BY ts DESC, id DESC LIMIT 1`,
+				host, method, sinceTS, prevID, pathLike,
+			).Scan(&id)
+			if err == nil && id != "" {
+				return id
+			}
+		}
+		return ""
+	}
+	if id := queryOnce(); id != "" {
+		return id
+	}
+	ticker := time.NewTicker(20 * time.Millisecond)
+	defer ticker.Stop()
+	deadline := time.NewTimer(300 * time.Millisecond)
+	defer deadline.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return ""
+		case <-deadline.C:
+			return queryOnce()
+		case <-ticker.C:
+			if id := queryOnce(); id != "" {
+				return id
+			}
+		}
+	}
 }
 
 // replayClient builds a one-shot client that goes through the local proxy and
