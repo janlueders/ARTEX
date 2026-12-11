@@ -1272,6 +1272,7 @@ func (b *KubernetesBackend) Exec(ctx context.Context, taskID string, req ExecReq
 		Truncated:  truncated,
 		TimedOut:   timedOut,
 		DurationMS: time.Since(start).Milliseconds(),
+		ProxyHosts: []string{kt.proxyIP},
 	}, nil
 }
 
