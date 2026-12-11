@@ -55,6 +55,24 @@ type taskLLMRuntime struct {
 	s        *Server
 	taskID   string
 	agentKey string
+	// skipBinding ignores the role's agent binding, so the role resolves to the
+	// task chain or the global profile. The goal decomposer's refusal fallback
+	// uses it after the bound profile refused the request.
+	skipBinding bool
+}
+
+// binding returns the role's agent-bound provider unless skipBinding is set or
+// the binding is currently excluded for this task and role (e.g. it just
+// refused or exhausted its quota).
+func (r *taskLLMRuntime) binding() (llm.Provider, agent.Config, int64, bool) {
+	if r.skipBinding {
+		return nil, agent.Config{}, 0, false
+	}
+	prov, cfg, id, ok := r.s.agentBindingProvider(r.agentKey)
+	if ok && r.s.bindSourceExcluded(r.taskID, r.agentKey, id) {
+		return nil, agent.Config{}, 0, false
+	}
+	return prov, cfg, id, ok
 }
 
 type taskLLMError struct {
@@ -233,7 +251,7 @@ func (r *taskLLMRuntime) currentFor(ctx context.Context) (taskLLMSelection, erro
 	r.s.syncTaskLLMState(pt)
 	t, _ := r.s.m.Task(r.taskID)
 	sel := taskLLMSelection{task: t, revision: pt.LLMChainRevision}
-	if prov, cfg, id, ok := r.s.agentBindingProvider(r.agentKey); ok && !r.s.bindSourceExcluded(r.taskID, r.agentKey, id) {
+	if prov, cfg, id, ok := r.binding(); ok {
 		sel.provider, sel.retry = prov, cfg.Retry
 		sel.bindingID = id
 		sel.healthProfileID = healthIDFor(prov, id)
@@ -318,7 +336,7 @@ func (r *taskLLMRuntime) activeCfg() (agent.Config, bool) {
 	if err != nil || pt == nil {
 		return agent.Config{}, false
 	}
-	if _, cfg, _, ok := r.s.agentBindingProvider(r.agentKey); ok {
+	if _, cfg, _, ok := r.binding(); ok {
 		return cfg, true
 	}
 	if len(pt.LLMProfileIDs) > 0 && pt.ActiveLLMProfileID != nil {
@@ -760,7 +778,7 @@ func isRetryableStreamError(err error) bool {
 // CompactionWindow mirrors current()'s precedence so the context window always
 // matches the provider the role will actually stream on.
 func (r *taskLLMRuntime) CompactionWindow() int {
-	if _, cfg, _, ok := r.s.agentBindingProvider(r.agentKey); ok {
+	if _, cfg, _, ok := r.binding(); ok {
 		return cfg.CompactionWindow()
 	}
 	taskNum, err := parseTaskID(r.taskID)
