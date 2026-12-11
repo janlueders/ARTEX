@@ -36,7 +36,10 @@ from disposable per-task **worker** containers (`artex-worker:local`).
    the list as `ARTEX_NEVER_CIDRS`. The host's other addresses (LAN, public)
    stay reachable when a scope covers them.
    `ARTEX_TASK_DNS` can pin the proxy's resolver; the worker never resolves
-   names. Logs one JSON line per connection to `/app/data/egress-audit/<id>/egress.jsonl` and stdout.
+   names. Block rules from the global `asset_intercept_rules` table and the
+   task's `action='block'` rows are applied **before** the allowlists, including
+   to resolved addresses, so a rule denies even when the host is in scope. Logs
+   one JSON line per connection to `/app/data/egress-audit/<id>/egress.jsonl` and stdout.
 
 ## Running with the sandbox
 

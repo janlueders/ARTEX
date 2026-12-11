@@ -63,6 +63,7 @@ type SandboxRunInfo struct {
 	RefreshScope func(context.Context) ([]string, []string, error)
 	// NetworkAccessRules only checks declarations. Existing target gates still enforce block rules.
 	NetworkAccessRules NetworkAccessRuleReader
+	DenyRules          []sandbox.DenyRule // block rules layered over the allowlists
 }
 
 type sandboxCtxKey struct{}
@@ -157,6 +158,7 @@ func ExecInSandbox(ctx context.Context, argv []string, workingDir string, timeou
 		Env:          sandbox.FilterPanelEnv(env),
 		ScopeDomains: info.ScopeDomains,
 		ScopeCIDRs:   info.ScopeCIDRs,
+		DenyRules:    info.DenyRules,
 	}
 	resp, err := ex.Runner.Exec(ctx, info.TaskID, req)
 	if err == nil {
@@ -250,6 +252,12 @@ func SandboxEgressPolicy(ctx context.Context) *sandbox.EgressPolicy {
 	info, _ := SandboxRunInfoFromContext(ctx)
 	pol, err := sandbox.NewEgressPolicy(info.TaskID, info.ScopeDomains, info.ScopeCIDRs, nil)
 	if err != nil {
+		pol, _ = sandbox.NewEgressPolicy(info.TaskID, nil, nil, nil)
+		return pol
+	}
+	if err := pol.SetDeny(info.DenyRules); err != nil {
+		// A block rule that cannot be parsed must not widen egress: an empty
+		// policy allows nothing.
 		pol, _ = sandbox.NewEgressPolicy(info.TaskID, nil, nil, nil)
 	}
 	if info.RefreshScope != nil || info.ResolveScope != nil {

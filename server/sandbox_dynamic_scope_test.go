@@ -166,7 +166,10 @@ func TestEngineTaskSandboxRefreshesApprovedRootDomainMidRun(t *testing.T) {
 	e.SetSandbox(stub, sandbox.ModeRequired, t.TempDir())
 
 	// Freeze-avoidance test: ctx is created once when the intent/round begins.
-	baseCtx := e.withTaskSandbox(context.Background(), "6")
+	baseCtx, err := e.withTaskSandbox(context.Background(), "6")
+	if err != nil {
+		t.Fatalf("withTaskSandbox: %v", err)
+	}
 
 	var proxyHits atomic.Int32
 	proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
