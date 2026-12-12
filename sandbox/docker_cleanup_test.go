@@ -124,6 +124,7 @@ func newFakeDockerBackend(t *testing.T, f http.Handler) *DockerBackend {
 	// temp dir) instead.
 	root, err := os.MkdirTemp(os.Getenv("GOTMPDIR"), "artex-dk")
 	if err != nil {
+		_ = os.RemoveAll(root)
 		t.Fatal(err)
 	}
 	sock := filepath.Join(root, "docker.sock")
