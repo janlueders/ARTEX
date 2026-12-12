@@ -12,7 +12,7 @@ import (
 
 func TestDreamerBackgroundMigrationUpgradeReplayAndReopen(t *testing.T) {
 	dsn := scratchDSN(t, "dreamer_background_upgrade")
-	d, task := dreamerUpgradeTask(t, dsn, 33)
+	d, task := dreamerUpgradeTask(t, dsn, 48)
 	t.Cleanup(func() {
 		if d != nil {
 			d.Close()
@@ -41,7 +41,7 @@ func TestDreamerBackgroundMigrationUpgradeReplayAndReopen(t *testing.T) {
 		t.Fatal(err)
 	}
 	replayDreamerDDL(t, d, "0049_dreamer_background.sql")
-	if _, err := d.Exec(`DELETE FROM schema_migrations WHERE version >= 34`); err != nil {
+	if _, err := d.Exec(`DELETE FROM schema_migrations WHERE version >= 49`); err != nil {
 		t.Fatal(err)
 	}
 	d.Close()
