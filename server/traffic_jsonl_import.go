@@ -186,6 +186,7 @@ func importTaskTrafficJSONL(taskDir string, tr *traffic.Traffic) error {
 				} else if ex, cerr := l.toRecordedExchange(); cerr != nil {
 					log.Printf("[traffic/import] %s: skip entry: %v", filepath.Base(taskDir), cerr)
 				} else {
+					ex.TaskID = filepath.Base(taskDir)
 					tr.ImportRecordedExchange(ex)
 					imported++
 				}
