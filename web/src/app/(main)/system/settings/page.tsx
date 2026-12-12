@@ -14,6 +14,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 
+import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
@@ -34,6 +35,7 @@ import {
 } from "./_state/system-settings-page.reducer";
 import { GlobalEgressAllowCard } from "./global-egress-allow-card";
 import { NoiseProfileCard } from "./noise-profile-card";
+import { SSRFVerificationCard } from "./ssrf-verification-card";
 
 // Renders a translated string, turning <b>…</b> and <code>…</code> spans into elements, so a sentence with emphasis stays one key.
 function rich(s: string): React.ReactNode[] {
@@ -48,7 +50,7 @@ function rich(s: string): React.ReactNode[] {
 
 export default function SystemSettingsPage() {
   const [state, dispatch] = React.useReducer(systemSettingsPageReducer, initialSystemSettingsPageState);
-  const { switches, webSearch: webSearchState, apiKeys, globalProxy: globalProxyInput, runtime } = state;
+  const { switches, webSearch: webSearchState, apiKeys, globalProxy: globalProxyInput, runtime, loadError } = state;
   const { trafficCapture, agentTrafficBinding, injectPlanner, injectWorker, noaCompaction } = switches;
   const { enabled: webSearch, backend, proxy: proxyInput } = webSearchState;
   const { set: braveKeySet, input: braveKeyInput } = apiKeys.brave;
@@ -67,6 +69,9 @@ export default function SystemSettingsPage() {
     if (!s || !settingsQuery.dataUpdatedAt) return;
     dispatch({ type: "settingsLoaded", settings: s });
   }, [settingsQuery.data, settingsQuery.dataUpdatedAt]);
+  React.useEffect(() => {
+    if (settingsQuery.error) dispatch({ type: "loadFailed", error: (settingsQuery.error as Error).message });
+  }, [settingsQuery.error]);
 
   const apply = (s: Settings) => void writeQueryData(queryClient, queryKeys.settings(), s);
   const setSwitch = (key: SettingsSwitch, value: boolean) => dispatch({ type: "switchChanged", key, value });
@@ -76,6 +81,7 @@ export default function SystemSettingsPage() {
     mutationFn: (days: number) => api.setSettings({ traffic_retention_days: days }),
     onSuccess: (s, days) => {
       apply(s);
+      dispatch({ type: "retentionSaved", days: s.traffic_retention_days ?? 0 });
       toast.success(
         days === 0
           ? t("Traffic retention disabled; recorded traffic is kept forever")
@@ -135,6 +141,7 @@ export default function SystemSettingsPage() {
     onSuccess: apply,
     onError: (_, v) => setSwitch("trafficCapture", !v), // revert on failure
   });
+
   const toggleTraffic = (v: boolean) => {
     setSwitch("trafficCapture", v); // optimistic
     trafficSave.mutate(v);
@@ -367,6 +374,7 @@ export default function SystemSettingsPage() {
         <NoiseProfileCard />
         <DNSLogCard />
         <GlobalEgressAllowCard />
+        <SSRFVerificationCard />
 
         <Card className="mb-4 break-inside-avoid md:mb-6">
           <CardHeader>
@@ -423,11 +431,15 @@ export default function SystemSettingsPage() {
                   type="number"
                   min={0}
                   value={trafficRetention}
-                  disabled={!loaded || savingRetention || pruning}
+                  disabled={!loaded || !!loadError || savingRetention || pruning}
                   onChange={(e) => dispatch({ type: "retentionChanged", value: e.target.value })}
                 />
               </div>
-              <Button variant="outline" disabled={!loaded || savingRetention || pruning} onClick={saveRetention}>
+              <Button
+                variant="outline"
+                disabled={!loaded || !!loadError || savingRetention || pruning}
+                onClick={saveRetention}
+              >
                 {savingRetention ? t("Saving…") : t("Save")}
               </Button>
             </div>
@@ -435,12 +447,22 @@ export default function SystemSettingsPage() {
               <span className="text-xs text-muted-foreground">{t("Prune now uses the saved retention window.")}</span>
               <Button
                 variant="outline"
-                disabled={!loaded || savingRetention || pruning}
+                disabled={!loaded || !!loadError || savingRetention || pruning}
                 onClick={() => trafficPrune.mutate()}
               >
                 {pruning ? t("Pruning…") : t("Prune now")}
               </Button>
             </div>
+            {loadError ? (
+              <Alert variant="destructive">
+                <AlertDescription>
+                  {loadError}
+                  <Button variant="link" onClick={() => settingsQuery.refetch()}>
+                    {t("Retry")}
+                  </Button>
+                </AlertDescription>
+              </Alert>
+            ) : null}
           </CardContent>
         </Card>
 

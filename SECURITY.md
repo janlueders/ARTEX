@@ -63,17 +63,40 @@ browser/MCP service. Keep those services behind their own network policy.
 Notification HTTP/SMTP and the Telegram chat bridge refuse the same ranges
 at connection time. For a self-hosted integration, set
 `ARTEX_NOTIFY_PRIVATE_ENDPOINTS` to comma-separated exact `host:port` entries,
-for example `relay.example:443,[fd7a:115c:a1e0::42]:8443`, and restart the panel.
-Hostnames are case-insensitive; ports are required, including default ports.
+for example `relay.example:443,[fd7a:115c:a1e0::42]:8443`. Restart the panel with
+the updated environment after adding or removing entries. With Compose,
+recreate the panel container: `docker compose restart` retains its old environment.
+Exception hostnames must be ASCII (use Punycode for internationalized domains)
+and are case-insensitive; a trailing dot must match because it changes DNS
+search behavior. Ports are required, including default ports.
+IPv6 literals may include an interface zone, for example
+`[fd7a:115c:a1e0::42%eth0]:443` (use literal `%`, not URL-encoded `%25`).
+The zone is case-sensitive and must match exactly; a zoned entry does not
+grant access to the zone-free address or another interface.
 Invalid entries grant nothing. This setting only opens the management ranges,
 not loopback/link-local/metadata destinations. `ARTEX_NOTIFY_ALLOW_LOCAL` does
 not open management ranges. DNS resolution to the configured resolver and
 dashboard links included in messages continue to work.
 
 LLM integrations retain their separate `ARTEX_LLM_PRIVATE_ENDPOINTS` policy.
-Neither service allowlist grants task tools access. Rebuild/restart the runner
-and egress-proxy image when upgrading so existing task proxies are recreated
-with the new policy. Previously scoped management-network targets will be refused.
+Neither service allowlist grants task tools access. Previously scoped
+management-network targets will be refused after the upgrade is applied.
+
+For an upgrade, stop affected task execution and terminate its old worker and
+proxy containers/Pods, confirming they have terminated; preserve workspace
+volumes. Upgrade every panel replica, the runner, proxy images and Kubernetes
+chart together, confirming that no old panel process remains.
+A runner restart alone is insufficient: Kubernetes can adopt live proxies
+with their previous image and environment, and Docker recovery cleanup can fail.
+Before resuming affected task commands, recreate and verify their sandboxes:
+the proxy must use the updated image and `ARTEX_NEVER_CIDRS` must contain the
+management ranges and embedded forms listed above. On Kubernetes, also verify
+the per-task NetworkPolicy excludes those ranges; Helm admission checks object
+writes and does not update existing Pods. Readiness alone does not verify these
+denials: test them against controlled fixtures. Also verify a panel tool refuses
+a controlled management destination even when task scope includes it, and
+verify panel notification refusal without a matching endpoint exception.
+Keep tasks stopped if replacement or verification fails.
 
 CGNAT is shared with other networks; these ranges do not identify every tailnet
 route. Subnet routers can expose other prefixes. Custom protected CIDRs and

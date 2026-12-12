@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"time"
@@ -166,7 +167,7 @@ func validateHTTPURL(raw string) error {
 	if u.Host == "" {
 		return errors.New("missing host name")
 	}
-	if ip := net.ParseIP(u.Hostname()); ip != nil {
+	if _, err := netip.ParseAddr(u.Hostname()); err == nil {
 		port := u.Port()
 		if port == "" {
 			port = "443"

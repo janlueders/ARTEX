@@ -227,8 +227,8 @@ func TestOpenAdoptsLegacyBountyMigrationHistory(t *testing.T) {
 		t.Fatalf("open merged migration lineage: %v", err)
 	}
 	currentRows := assertEmbeddedApplied(t, d)
-	if len(currentRows) != 40 {
-		t.Fatalf("current schema_migrations has %d rows, want 40", len(currentRows))
+	if len(currentRows) != 47 {
+		t.Fatalf("current schema_migrations has %d rows, want 47", len(currentRows))
 	}
 	for i, name := range []string{
 		"0022_target_gate_backfill.sql",

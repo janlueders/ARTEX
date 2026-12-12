@@ -2,7 +2,7 @@
 
 import * as React from "react";
 
-import { useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
+import { type Query, useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import { PlusIcon, RefreshCwIcon, ServerIcon, Trash2Icon } from "lucide-react";
 import { toast } from "sonner";
 
@@ -18,37 +18,92 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import { intlLocale, t } from "@/i18n";
 import { api } from "@/lib/api";
-import { isFreshRead, refreshQueries, writeQueryData } from "@/lib/query/client";
+import { refreshQueries, writeQueryData } from "@/lib/query/client";
+import { type ReadState, watchFreshRead } from "@/lib/query/fresh-read";
 import { queryKeys } from "@/lib/query/keys";
+import { retryToast, useReadState } from "@/lib/query/use-fresh-read";
+import { useQueryErrorToast } from "@/lib/query/use-query-error-toast";
 import type { MCPServer } from "@/lib/types";
 
 import { type FormState, initialMCPPageState, type MCPEditorTab, mcpPageReducer } from "./_state/mcp-page.reducer";
+
+const VISIBILITY_TOAST = "mcp-visibility-failed";
 
 export default function MCPPage() {
   const [state, dispatch] = React.useReducer(mcpPageReducer, initialMCPPageState);
   const { open, editing, tab, form } = state.editor; // editing null = add mode
 
   const queryClient = useQueryClient();
-  const agents = useQuery({ queryKey: queryKeys.agents(), queryFn: api.agents }).data ?? [];
+  const agentsQuery = useQuery({ queryKey: queryKeys.agents(), queryFn: api.agents });
+  const agents = agentsQuery.data ?? [];
+  useQueryErrorToast(agentsQuery, (message) => t("Load failed: {error}", { error: message }));
   const serversQuery = useQuery({ queryKey: queryKeys.mcpServers(), queryFn: api.mcpServers });
   const servers = serversQuery.data ?? [];
-  const serversFresh = isFreshRead(serversQuery);
-  const visibility = useQueries({
+  const serversRead = useReadState(queryKeys.mcpServers());
+  const serversFresh = serversRead.fresh;
+  const visibilityQueries = useQueries({
     queries: servers.map((s) => ({
       queryKey: queryKeys.resourceVisibility("mcp", s.id),
       queryFn: () => api.resourceVisibility("mcp", s.id),
     })),
-    combine: (results) => Object.fromEntries(servers.map((s, i) => [s.id, results[i]?.data ?? []])),
   });
+  const visibility: Record<number, string[]> = {};
+  servers.forEach((s, i) => {
+    visibility[s.id] = visibilityQueries[i]?.data ?? [];
+  });
+  const [visibilityRead, setVisibilityRead] = React.useState<Record<number, ReadState>>({});
+  const [visibilityFailed, setVisibilityFailed] = React.useState<Record<number, string>>({});
+  React.useEffect(() => {
+    const watch = watchFreshRead(
+      queryClient,
+      queryKeys.resourceVisibilityOf("mcp"),
+      {
+        onChange: (key, read) => {
+          const id = Number(key[2]);
+          setVisibilityRead((current) => ({ ...current, [id]: read }));
+          if (read.fresh) {
+            setVisibilityFailed((current) =>
+              Object.fromEntries(Object.entries(current).filter(([k]) => Number(k) !== id)),
+            );
+          }
+        },
+        onFailed: (key, error) => setVisibilityFailed((current) => ({ ...current, [Number(key[2])]: error.message })),
+      },
+      { exact: false },
+    );
+    return () => {
+      watch.stop();
+      toast.dismiss(VISIBILITY_TOAST);
+    };
+  }, [queryClient]);
+  const failedServers = servers.filter((s) => visibilityFailed[s.id] !== undefined);
+  const failedIds = failedServers.map((s) => s.id).join(",");
+  const visibilityFailure = failedServers.map((s) => `${s.name}: ${visibilityFailed[s.id]}`).join("; ");
+  React.useEffect(() => {
+    if (!visibilityFailure) {
+      toast.dismiss(VISIBILITY_TOAST);
+      return;
+    }
+    const failed = {
+      queryKey: queryKeys.resourceVisibilityOf("mcp"),
+      predicate: (query: Query) => failedIds.split(",").includes(String(query.queryKey[2])),
+    };
+    retryToast(VISIBILITY_TOAST, visibilityFailure, async () => {
+      await queryClient.cancelQueries(failed);
+      await queryClient.refetchQueries(failed);
+    });
+  }, [visibilityFailure, failedIds, queryClient]);
   const toolsQuery = useQuery({
     queryKey: queryKeys.mcpTools(editing?.id ?? 0),
     queryFn: () => api.mcpTools(editing?.id ?? 0),
     enabled: open && editing !== null,
   });
+  useQueryErrorToast(toolsQuery, (message) => t("Load failed: {error}", { error: message }));
   const tools = editing ? (toolsQuery.data ?? []) : [];
   const toolsLoading = editing !== null && toolsQuery.isPending;
 
   const reload = () => {
+    void refreshQueries(queryClient, { queryKey: queryKeys.agents() });
     void refreshQueries(queryClient, { queryKey: queryKeys.mcpServers() });
     void refreshQueries(queryClient, { queryKey: queryKeys.resourceVisibilityOf("mcp") });
   };
@@ -57,6 +112,11 @@ export default function MCPPage() {
   React.useEffect(() => {
     if (open && !editing) draft.current = form;
   }, [open, editing, form]);
+
+  function setF(patch: Partial<FormState>) {
+    if (!editing) draft.current = { ...form, ...patch };
+    dispatch({ type: "formFieldChanged", patch });
+  }
 
   function parseEnv(text: string): Record<string, string> {
     const out: Record<string, string> = {};
@@ -102,12 +162,14 @@ export default function MCPPage() {
 
   const save = useMutation({
     mutationFn: (server: Parameters<typeof api.saveMcpServer>[0]) => api.saveMcpServer(server),
+    gcTime: 0,
+    onSettled: () => {
+      save.reset();
+    },
     onSuccess: (_, server) => {
       toast.success(server.id !== undefined ? t("Saved") : t("MCP server added"));
-      if (server.id === undefined) {
-        draft.current = null;
-        dispatch({ type: "editorChanged", patch: { open: false } });
-      }
+      if (server.id === undefined) draft.current = null;
+      if (server.id === undefined) dispatch({ type: "editorChanged", patch: { open: false } });
       reload();
     },
     onError: (e) => toast.error(t("Save failed: {error}", { error: e.message })),
@@ -126,6 +188,8 @@ export default function MCPPage() {
       toast.error(t("Please fill in the remote URL"));
       return;
     }
+    const current = editing ? servers.find((s) => s.id === editing.id) : undefined;
+    if (editing && (!serversFresh || !current)) return;
     const base =
       form.transport !== "stdio"
         ? {
@@ -149,7 +213,7 @@ export default function MCPPage() {
     save.mutate({
       ...(editing ? { id: editing.id } : {}),
       name: form.name.trim(),
-      enabled: editing ? editing.enabled : true,
+      enabled: current ? current.enabled : true,
       ...base,
     });
   }
@@ -165,6 +229,7 @@ export default function MCPPage() {
   });
 
   async function removeServer(s: MCPServer) {
+    if (!serversRead.seen) return;
     try {
       await api.deleteMcpServer(s.id);
       toast.success(t("Deleted: {name}", { name: s.name }));
@@ -176,6 +241,7 @@ export default function MCPPage() {
   }
 
   async function toggleEnabled(s: MCPServer) {
+    if (!serversFresh) return;
     try {
       await api.saveMcpServer({ ...s, enabled: !s.enabled });
       reload();
@@ -184,8 +250,11 @@ export default function MCPPage() {
     }
   }
 
+  const canToggleVisibility = (serverId: number, on: boolean) =>
+    on ? !!visibilityRead[serverId]?.seen : !!visibilityRead[serverId]?.fresh && serversFresh;
   async function toggleVisibility(serverId: number, agentId: string, agentName: string) {
     const on = (visibility[serverId] ?? []).includes(agentId);
+    if (!canToggleVisibility(serverId, on)) return;
     try {
       await api.toggleVisibility(agentId, "mcp", serverId, !on);
       toast.success(
@@ -208,21 +277,21 @@ export default function MCPPage() {
             <Button
               type="button"
               variant={form.transport === "stdio" ? "default" : "outline"}
-              onClick={() => dispatch({ type: "formFieldChanged", patch: { transport: "stdio" } })}
+              onClick={() => setF({ transport: "stdio" })}
             >
               {t("stdio (local)")}
             </Button>
             <Button
               type="button"
               variant={form.transport === "http" ? "default" : "outline"}
-              onClick={() => dispatch({ type: "formFieldChanged", patch: { transport: "http" } })}
+              onClick={() => setF({ transport: "http" })}
             >
               {t("http (remote)")}
             </Button>
             <Button
               type="button"
               variant={form.transport === "sse" ? "default" : "outline"}
-              onClick={() => dispatch({ type: "formFieldChanged", patch: { transport: "sse" } })}
+              onClick={() => setF({ transport: "sse" })}
             >
               {t("sse (legacy)")}
             </Button>
@@ -234,7 +303,7 @@ export default function MCPPage() {
             id="m-name"
             placeholder="filesystem"
             value={form.name}
-            onChange={(e) => dispatch({ type: "formFieldChanged", patch: { name: e.target.value } })}
+            onChange={(e) => setF({ name: e.target.value })}
           />
         </div>
         {form.transport === "stdio" ? (
@@ -246,7 +315,7 @@ export default function MCPPage() {
                 className="font-mono"
                 placeholder="npx"
                 value={form.command}
-                onChange={(e) => dispatch({ type: "formFieldChanged", patch: { command: e.target.value } })}
+                onChange={(e) => setF({ command: e.target.value })}
               />
             </div>
             <div className="grid gap-2">
@@ -256,7 +325,7 @@ export default function MCPPage() {
                 className="font-mono"
                 placeholder="-y @modelcontextprotocol/server-filesystem /data"
                 value={form.args}
-                onChange={(e) => dispatch({ type: "formFieldChanged", patch: { args: e.target.value } })}
+                onChange={(e) => setF({ args: e.target.value })}
               />
             </div>
           </>
@@ -268,13 +337,13 @@ export default function MCPPage() {
               className="font-mono"
               placeholder="https://mcp.example.com/mcp"
               value={form.url}
-              onChange={(e) => dispatch({ type: "formFieldChanged", patch: { url: e.target.value } })}
+              onChange={(e) => setF({ url: e.target.value })}
             />
             <div className="flex items-center gap-2 text-sm">
               <Checkbox
                 aria-label={t("Skip TLS certificate verification (self-signed certs)")}
                 checked={form.insecure}
-                onCheckedChange={(v) => dispatch({ type: "formFieldChanged", patch: { insecure: v === true } })}
+                onCheckedChange={(v) => setF({ insecure: v === true })}
               />
               {t("Skip TLS certificate verification (self-signed certs)")}
             </div>
@@ -285,7 +354,7 @@ export default function MCPPage() {
               min={5}
               placeholder="120"
               value={form.timeoutSeconds}
-              onChange={(e) => dispatch({ type: "formFieldChanged", patch: { timeoutSeconds: e.target.value } })}
+              onChange={(e) => setF({ timeoutSeconds: e.target.value })}
             />
           </div>
         )}
@@ -300,7 +369,7 @@ export default function MCPPage() {
             className="font-mono"
             placeholder={form.transport !== "stdio" ? "Authorization=Bearer xxxx" : "API_KEY=xxxx\nFOO=bar"}
             value={form.env}
-            onChange={(e) => dispatch({ type: "formFieldChanged", patch: { env: e.target.value } })}
+            onChange={(e) => setF({ env: e.target.value })}
           />
         </div>
       </div>
@@ -372,8 +441,19 @@ export default function MCPPage() {
                 <ServerIcon className="text-muted-foreground size-4 shrink-0" />
                 <CardTitle className="truncate text-base">{s.name}</CardTitle>
                 <div className="ml-auto flex shrink-0 items-center gap-2" data-card-click-ignore>
-                  <Switch checked={s.enabled} onCheckedChange={() => toggleEnabled(s)} aria-label={t("Enable")} />
-                  <Button size="icon" variant="outline" aria-label={t("Delete")} onClick={() => removeServer(s)}>
+                  <Switch
+                    checked={s.enabled}
+                    disabled={!serversFresh}
+                    onCheckedChange={() => toggleEnabled(s)}
+                    aria-label={t("Enable")}
+                  />
+                  <Button
+                    size="icon"
+                    variant="outline"
+                    aria-label={t("Delete")}
+                    disabled={!serversRead.seen}
+                    onClick={() => removeServer(s)}
+                  >
                     <Trash2Icon className="text-destructive" />
                   </Button>
                 </div>
@@ -419,6 +499,7 @@ export default function MCPPage() {
                       <Checkbox
                         aria-label={a.name}
                         checked={(visibility[s.id] ?? []).includes(a.id)}
+                        disabled={!canToggleVisibility(s.id, (visibility[s.id] ?? []).includes(a.id))}
                         onCheckedChange={() => toggleVisibility(s.id, a.id, a.name)}
                       />
                       {a.name}
@@ -453,7 +534,7 @@ export default function MCPPage() {
               <TabsContent value="config" className="min-h-0 flex-1 overflow-y-auto">
                 {renderForm()}
                 <div className="flex gap-2 pt-2 pb-6">
-                  <Button onClick={saveForm} disabled={save.isPending}>
+                  <Button onClick={saveForm} disabled={save.isPending || (editing !== null && !serversFresh)}>
                     {t("Save")}
                   </Button>
                 </div>
@@ -466,7 +547,7 @@ export default function MCPPage() {
             <div className="flex min-h-0 flex-1 flex-col overflow-y-auto px-4">
               {renderForm()}
               <div className="pt-2 pb-6">
-                <Button onClick={saveForm} disabled={save.isPending}>
+                <Button onClick={saveForm} disabled={save.isPending || (editing !== null && !serversFresh)}>
                   <PlusIcon /> {t("Add")}
                 </Button>
               </div>

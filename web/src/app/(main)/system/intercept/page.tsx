@@ -845,7 +845,7 @@ export default function InterceptPage() {
               <Input
                 placeholder={t("Give the rule a name")}
                 value={form.name}
-                onChange={(e) => dispatch({ type: "formFieldChanged", patch: { name: e.target.value } })}
+                onChange={(e) => set({ name: e.target.value })}
               />
             </Field>
 
@@ -853,9 +853,7 @@ export default function InterceptPage() {
               <Input
                 type="number"
                 value={form.priority}
-                onChange={(e) =>
-                  dispatch({ type: "formFieldChanged", patch: { priority: parseInt(e.target.value) || 0 } })
-                }
+                onChange={(e) => set({ priority: parseInt(e.target.value) || 0 })}
               />
             </Field>
 
@@ -864,9 +862,7 @@ export default function InterceptPage() {
             <Field label={t("Match target")}>
               <Select
                 value={form.match_target}
-                onValueChange={(v) =>
-                  dispatch({ type: "formFieldChanged", patch: { match_target: v as RuleForm["match_target"] } })
-                }
+                onValueChange={(v) => set({ match_target: v as RuleForm["match_target"] })}
               >
                 <SelectTrigger>
                   <SelectValue />
@@ -884,10 +880,7 @@ export default function InterceptPage() {
                 onValueChange={(v) => {
                   const match_type = v as RuleForm["match_type"];
                   // An argv rule always matches the Bash command in tool_input.
-                  dispatch({
-                    type: "formFieldChanged",
-                    patch: match_type === "argv" ? { match_type, match_target: "tool_input" } : { match_type },
-                  });
+                  set(match_type === "argv" ? { match_type, match_target: "tool_input" } : { match_type });
                 }}
               >
                 <SelectTrigger>
@@ -907,7 +900,7 @@ export default function InterceptPage() {
                   form.match_type === "regex" ? "^Bash$" : form.match_type === "argv" ? '["git","push"]' : "rm -rf"
                 }
                 value={form.pattern}
-                onChange={(e) => dispatch({ type: "formFieldChanged", patch: { pattern: e.target.value } })}
+                onChange={(e) => set({ pattern: e.target.value })}
               />
               {regexWarn && (
                 <p className="text-xs text-amber-600 mt-1">
@@ -936,10 +929,7 @@ export default function InterceptPage() {
             <Separator />
 
             <Field label={t("Interception policy")}>
-              <Select
-                value={form.action}
-                onValueChange={(v) => dispatch({ type: "formFieldChanged", patch: { action: v as InterceptAction } })}
-              >
+              <Select value={form.action} onValueChange={(v) => set({ action: v as InterceptAction })}>
                 <SelectTrigger>
                   <SelectValue />
                 </SelectTrigger>
@@ -964,7 +954,7 @@ export default function InterceptPage() {
                 <Textarea
                   placeholder={form.action === "deny" ? t("Blocked by the security policy") : ""}
                   value={form.message}
-                  onChange={(e) => dispatch({ type: "formFieldChanged", patch: { message: e.target.value } })}
+                  onChange={(e) => set({ message: e.target.value })}
                   rows={2}
                   className="resize-none"
                 />
@@ -981,10 +971,7 @@ export default function InterceptPage() {
                       {t("Handle automatically after the timeout instead of waiting")}
                     </p>
                   </div>
-                  <Switch
-                    checked={form.timeout_enabled}
-                    onCheckedChange={(v) => dispatch({ type: "formFieldChanged", patch: { timeout_enabled: v } })}
-                  />
+                  <Switch checked={form.timeout_enabled} onCheckedChange={(v) => set({ timeout_enabled: v })} />
                 </div>
                 {form.timeout_enabled && (
                   <div className="flex items-end gap-3">
@@ -996,16 +983,14 @@ export default function InterceptPage() {
                         value={form.timeout_seconds}
                         onChange={(e) => {
                           const n = parseInt(e.target.value, 10);
-                          if (n > 0) dispatch({ type: "formFieldChanged", patch: { timeout_seconds: n } });
+                          if (n > 0) set({ timeout_seconds: n });
                         }}
                       />
                     </Field>
                     <Field label={t("Timeout action")}>
                       <Select
                         value={form.timeout_action}
-                        onValueChange={(v) =>
-                          dispatch({ type: "formFieldChanged", patch: { timeout_action: v as "deny" | "allow" } })
-                        }
+                        onValueChange={(v) => set({ timeout_action: v as "deny" | "allow" })}
                       >
                         <SelectTrigger className="w-32">
                           <SelectValue />
@@ -1024,11 +1009,7 @@ export default function InterceptPage() {
             <Separator />
 
             <div className="flex items-center gap-3">
-              <Switch
-                id="rule-enabled"
-                checked={form.enabled}
-                onCheckedChange={(v) => dispatch({ type: "formFieldChanged", patch: { enabled: v } })}
-              />
+              <Switch id="rule-enabled" checked={form.enabled} onCheckedChange={(v) => set({ enabled: v })} />
               <Label htmlFor="rule-enabled" className="cursor-pointer">
                 {t("Enable this rule")}
               </Label>

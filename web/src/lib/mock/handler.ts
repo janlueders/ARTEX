@@ -1598,6 +1598,8 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
       },
     };
   }
+  if (seg[0] === "tasks" && seg[2] === "dreamer" && seg[3] === "candidates" && m === "GET")
+    return { items: [], next_before: "" };
   if (seg[0] === "tasks" && seg[2] === "coverage-graph") return D.coverageGraph;
   if (seg[0] === "tasks" && seg[2] === "asset-refs") return D.assetRefsFor(Number(q.get("asset_id") ?? 0));
 
@@ -2367,6 +2369,11 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   if (path === "/settings/dnslog" && m === "PUT")
     return { enabled: b.enabled, server: b.server, domain: b.domain, token_set: Boolean(b.token) };
   if (path === "/settings/dnslog/test" && m === "POST") return { ok: true };
+  if (path === "/settings/ssrf-verification" && m === "GET") return { url: ssrfVerificationURL };
+  if (path === "/settings/ssrf-verification" && m === "PUT") {
+    ssrfVerificationURL = String(b.url ?? "");
+    return { url: ssrfVerificationURL };
+  }
   if (path === "/settings" && m === "GET") return D.settings;
   if (path === "/settings" && m === "PUT") return { ...D.settings, ...b };
   if (path === "/settings/web-search/test") return { ok: true, count: 5, backend: D.settings.web_search_backend };
@@ -2654,3 +2661,5 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     ? []
     : {};
 }
+
+let ssrfVerificationURL = "";

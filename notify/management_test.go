@@ -37,13 +37,13 @@ func TestManagementNetworkDefaultRefusal(t *testing.T) {
 
 func TestManagementNetworkDialExceptions(t *testing.T) {
 	t.Setenv(AllowLocalTargetsEnv, "")
-	t.Setenv(PrivateEndpointsEnv, " Relay.Example.:0443, [fd7a:115c:a1e0::42]:8443,*.example:443,relay.example:*,https://bad.example:443,100.64.0.42,relay.example:0 ")
+	t.Setenv(PrivateEndpointsEnv, " Relay.Example:0443, [fd7a:115c:a1e0::42]:8443,*.example:443,relay.example:*,https://bad.example:443,100.64.0.42,relay.example:0 ")
 	for _, tc := range []struct {
 		endpoint, resolved string
 		allowed            bool
 	}{
 		{"relay.example:443", "100.64.0.42:443", true},
-		{"RELAY.EXAMPLE.:443", "[fd7a:115c:a1e0::42]:443", true},
+		{"RELAY.EXAMPLE:443", "[fd7a:115c:a1e0::42]:443", true},
 		{"relay.example:443", "[::ffff:100.64.0.42]:443", true},
 		{"relay.example:443", "[64:ff9b::6440:2a]:443", true},
 		{"relay.example:443", "[2002:6440:2a::1]:443", true},
@@ -72,6 +72,45 @@ func TestManagementNetworkDialExceptions(t *testing.T) {
 	}
 }
 
+func TestManagementNetworkDNSNameExceptions(t *testing.T) {
+	t.Setenv(AllowLocalTargetsEnv, "1")
+	for _, tc := range []struct {
+		entry, endpoint string
+		allowed         bool
+	}{
+		{" Relay.Example.:0443 ", "relay.example.:443", true},
+		{"relay.example.:443", "relay.example:443", false},
+		{" Relay.Example:0443 ", "relay.example:443", true},
+		{"relay.example:443", "relay.example.:443", false},
+		{"relay.:443", "relay:443", false},
+		{"relay:443", "relay.:443", false},
+		{"relay.example:443", "RELAY.EXAMPLE:443", true},
+		{"relay.example:443", "ＲＥＬＡＹ.example:443", false},
+		{"k.example:443", "K.example:443", false},
+		{"xn--bcher-kva.example:443", "bücher.example:443", false},
+		{"bücher.example:443", "xn--bcher-kva.example:443", false},
+		{"xn--bcher-kva.example:443", "xn--bcher-kva.example:443", true},
+		{"mx--relay.example:443", "MX--RELAY.EXAMPLE:443", true},
+		{"mx--relay.example.:443", "mx--relay.example.:443", true},
+		{"mx--relay.example:443", "mx-relay.example:443", false},
+		{"-relay.example:443", "-relay.example:443", false},
+		{"relay-.example:443", "relay-.example:443", false},
+		{"relay..example:443", "relay..example:443", false},
+		{"relay.example..:443", "relay.example..:443", false},
+		{"relay_name.example:443", "relay_name.example:443", false},
+		{strings.Repeat("a", 63) + ".example:443", strings.Repeat("a", 63) + ".example:443", true},
+		{strings.Repeat("a", 64) + ".example:443", strings.Repeat("a", 64) + ".example:443", false},
+		{strings.Repeat("a.", 126) + "a.:443", strings.Repeat("a.", 126) + "a.:443", true},
+		{strings.Repeat("a.", 126) + "aa:443", strings.Repeat("a.", 126) + "aa:443", false},
+	} {
+		t.Setenv(PrivateEndpointsEnv, tc.entry)
+		err := deliveryDialer(tc.endpoint, time.Second).Control("tcp", "100.64.0.42:443", nil)
+		if (err == nil) != tc.allowed {
+			t.Errorf("entry=%q endpoint=%q: %v, want allowed %v", tc.entry, tc.endpoint, err, tc.allowed)
+		}
+	}
+}
+
 func TestManagementNetworkEndpointValidation(t *testing.T) {
 	t.Setenv(AllowLocalTargetsEnv, "")
 	t.Setenv("ARTEX_NOTIFY_PRIVATE_ENDPOINTS", "100.64.0.42:443,[fd7a:115c:a1e0::42]:8443,100.100.100.200:443,127.0.0.1:443,169.254.169.254:443")
@@ -96,9 +135,84 @@ func TestManagementNetworkEndpointValidation(t *testing.T) {
 	}
 }
 
-// Run only in a disposable Linux network namespace with 100.64.0.42/32,
-// 203.0.113.42/32 and fd7a:115c:a1e0::42/128 assigned to lo. The fixtures
-// are local to that namespace, never real overlay-network peers.
+func TestManagementNetworkZonedDial(t *testing.T) {
+	t.Setenv(PrivateEndpointsEnv, "")
+	for _, local := range []string{"", "1"} {
+		t.Setenv(AllowLocalTargetsEnv, local)
+		for _, tc := range []struct {
+			host    string
+			allowed bool
+		}{
+			{"fe80::42%eth0", local == "1"},
+			{"::1%lo", local == "1"},
+			{"fd00:1::42%eth0", true},
+			{"fd7a:115c:a1e0::42%eth0", false},
+			{"::ffff:100.64.0.42%eth0", false},
+			{"64:ff9b::6440:2a%eth0", false},
+			{"2002:6440:2a::1%eth0", false},
+		} {
+			endpoint := net.JoinHostPort(tc.host, "25")
+			if err := deliveryDialer(endpoint, time.Second).Control("tcp6", endpoint, nil); (err == nil) != tc.allowed {
+				t.Errorf("local=%q host=%s: %v, want allowed %v", local, tc.host, err, tc.allowed)
+			}
+			// URL validation must classify the same literal before delivery.
+			raw := "http://[" + strings.ReplaceAll(tc.host, "%", "%25") + "]:25/"
+			if err := validateHTTPURL(raw); (err == nil) != tc.allowed {
+				t.Errorf("local=%q URL=%s: %v, want allowed %v", local, raw, err, tc.allowed)
+			}
+		}
+	}
+}
+
+func TestManagementNetworkZonedExceptions(t *testing.T) {
+	t.Setenv(AllowLocalTargetsEnv, "1")
+	for _, tc := range []struct {
+		entry, host string
+		allowed     bool
+	}{
+		{"[fd7a:115c:a1e0::42%eth0]:443", "fd7a:115c:a1e0::42%eth0", true},
+		{"[FD7A:115C:A1E0:0:0:0:0:42%eth0]:0443", "fd7a:115c:a1e0::42%eth0", true},
+		{"[fd7a:115c:a1e0::42%eth0]:443", "fd7a:115c:a1e0::42%ETH0", false},
+		{"[fd7a:115c:a1e0::42%eth0]:443", "fd7a:115c:a1e0::42%eth1", false},
+		{"[fd7a:115c:a1e0::42%eth0]:443", "fd7a:115c:a1e0::42", false},
+		{"[fd7a:115c:a1e0::42]:443", "fd7a:115c:a1e0::42%eth0", false},
+		{"[fd7a:115c:a1e0::42%eth0]:8443", "fd7a:115c:a1e0::42%eth0", false},
+		{"[::ffff:100.64.0.42%eth0]:443", "::ffff:100.64.0.42%eth0", true},
+		{"[::ffff:100.64.0.42%eth0]:443", "100.64.0.42", false},
+		{"100.64.0.42:443", "::ffff:100.64.0.42%eth0", false},
+		{"[::ffff:100.100.100.200%eth0]:443", "::ffff:100.100.100.200%eth0", false},
+	} {
+		t.Setenv(PrivateEndpointsEnv, tc.entry)
+		endpoint := net.JoinHostPort(tc.host, "443")
+		if err := checkDeliveryDial(endpoint, endpoint); (err == nil) != tc.allowed {
+			t.Errorf("exception %q, endpoint %q: %v, want allowed %v", tc.entry, endpoint, err, tc.allowed)
+		}
+		raw := "https://" + strings.ReplaceAll(endpoint, "%", "%25") + "/hook"
+		if err := validateHTTPURL(raw); (err == nil) != tc.allowed {
+			t.Errorf("exception %q, URL %q: %v, want allowed %v", tc.entry, raw, err, tc.allowed)
+		}
+	}
+}
+
+// Run only in disposable Linux network and mount namespaces with 100.64.0.42/32,
+// 203.0.113.42/32, fd7a:115c:a1e0::42/128 and fe80::42/64 assigned to lo.
+// The fixtures are local to that namespace, never real overlay-network peers.
+// Build with `go test -race -c -o notify.test ./notify`, then enter
+// `sudo unshare --net --mount --propagation private -- sh`, keeping the PID
+// namespace and /proc unchanged. Inside that shell, isolate resolver files:
+//
+//	fixture=$(mktemp -d)
+//	trap 'rm -rf "$fixture"' EXIT
+//	printf '127.0.0.1 localhost\n::1 localhost\n' > "$fixture/hosts"
+//	printf 'hosts: files dns\n' > "$fixture/nsswitch.conf"
+//	printf 'nameserver 127.0.0.1\nsearch fixture.invalid\noptions ndots:5\n' > "$fixture/resolv.conf"
+//	for name in hosts nsswitch.conf resolv.conf; do
+//	    mount --bind "$fixture/$name" "/etc/$name" || exit 1
+//	done
+//
+// Bring lo up and add the addresses above with `ip addr add` (use
+// `ip -6 addr add ... nodad` for IPv6), then run in that shell:
+// `ARTEX_MANAGEMENT_NET_TEST=1 ./notify.test -test.run '^TestManagementNetworkIsolatedDelivery$'`.
 func TestManagementNetworkIsolatedDelivery(t *testing.T) {
 	if os.Getenv("ARTEX_MANAGEMENT_NET_TEST") != "1" {
 		t.Skip("requires isolated Linux network fixtures")
@@ -114,6 +228,14 @@ func TestManagementNetworkIsolatedDelivery(t *testing.T) {
 	if err != nil || self == init {
 		t.Fatal("must run in a disposable network namespace")
 	}
+	self, err = os.Readlink("/proc/self/ns/mnt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	init, err = os.Readlink("/proc/1/ns/mnt")
+	if err != nil || self == init {
+		t.Fatal("must run in a private mount namespace with isolated resolver files")
+	}
 	t.Setenv(AllowLocalTargetsEnv, "1") // Fixture HTTP is plaintext; protection still applies.
 	t.Setenv(PrivateEndpointsEnv, "")
 
@@ -126,9 +248,14 @@ func TestManagementNetworkIsolatedDelivery(t *testing.T) {
 		m := new(dns.Msg)
 		m.SetReply(r)
 		for _, q := range r.Question {
+			if q.Name != "relay.example." && q.Name != "changing.example." && q.Name != "mx--relay.example." {
+				m.Rcode = dns.RcodeNameError
+				m.Answer = nil
+				break
+			}
 			if q.Qtype == dns.TypeA {
 				ip := "203.0.113.42"
-				if privateAnswer.Load() || q.Name == "relay.example." {
+				if privateAnswer.Load() || q.Name != "changing.example." {
 					ip = "100.64.0.42"
 				}
 				m.Answer = append(m.Answer, &dns.A{Hdr: dns.RR_Header{Name: q.Name, Rrtype: dns.TypeA, Class: dns.ClassINET}, A: net.ParseIP(ip)})
@@ -196,6 +323,10 @@ func TestManagementNetworkIsolatedDelivery(t *testing.T) {
 	get("relay.example", "/", false)
 	t.Setenv(PrivateEndpointsEnv, "relay.example:"+port)
 	get("relay.example", "/", true)
+	get("relay.example.", "/", false)
+	t.Setenv(PrivateEndpointsEnv, "relay.example.:"+port)
+	get("relay.example.", "/", true)
+	get("relay.example", "/", false)
 	get("100.64.0.42", "/", false) // A hostname exception is not an IP grant.
 	t.Setenv(PrivateEndpointsEnv, "100.64.0.42:"+port)
 	get("relay.example", "/", false)
@@ -223,6 +354,11 @@ func TestManagementNetworkIsolatedDelivery(t *testing.T) {
 	get("fd7a:115c:a1e0::42", "/", false)
 	t.Setenv(PrivateEndpointsEnv, v6.Listener.Addr().String())
 	get("fd7a:115c:a1e0::42", "/", true)
+	t.Setenv(PrivateEndpointsEnv, "")
+	get("fd7a:115c:a1e0::42%25lo", "/", false)
+	t.Setenv(PrivateEndpointsEnv, net.JoinHostPort("fd7a:115c:a1e0::42%lo", port))
+	get("fd7a:115c:a1e0::42%25lo", "/", true)
+	get("fd7a:115c:a1e0::42", "/", false)
 	t.Setenv(PrivateEndpointsEnv, "")
 
 	// SMTP uses the same endpoint-bound control hook, including its real dial.
@@ -272,6 +408,52 @@ func TestManagementNetworkIsolatedDelivery(t *testing.T) {
 	if smtpHits.Load() != 1 {
 		t.Fatal("explicit SMTP exception did not reach fixture")
 	}
+
+	t.Run("ASCII hostname SMTP relay", func(t *testing.T) {
+		ln, err := net.Listen("tcp4", "100.64.0.42:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
+		f := &fakeSMTP{ln: ln, rcptReply: "250 OK", mailReply: "250 OK"}
+		go f.serve()
+		cfg := emailCfg(t, f, map[string]any{"host": "mx--relay.example"})
+		t.Setenv(PrivateEndpointsEnv, "")
+		if _, err := (emailChannel{}).Send(context.Background(), cfg, singleMsg()); err == nil || !strings.Contains(err.Error(), "protected management network") {
+			t.Fatalf("relay must require its own exception: %v", err)
+		}
+		_, port, _ := net.SplitHostPort(ln.Addr().String())
+		t.Setenv(PrivateEndpointsEnv, net.JoinHostPort("MX--RELAY.EXAMPLE", port))
+		if _, err := (emailChannel{}).Send(context.Background(), cfg, singleMsg()); err != nil {
+			t.Fatal(err)
+		}
+		if !f.sawCommand("DATA") || !f.sawCommand("QUIT") {
+			t.Fatal("relay did not receive the SMTP transaction")
+		}
+	})
+
+	t.Run("zoned SMTP relay", func(t *testing.T) {
+		ln, err := net.Listen("tcp6", "[fe80::42%lo]:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
+		f := &fakeSMTP{ln: ln, rcptReply: "250 OK", mailReply: "250 OK"}
+		go f.serve()
+		cfg := emailCfg(t, f, map[string]any{"host": "fe80::42%lo"})
+		t.Setenv(PrivateEndpointsEnv, "")
+		t.Setenv(AllowLocalTargetsEnv, "")
+		if _, err := (emailChannel{}).Send(context.Background(), cfg, singleMsg()); err == nil || !strings.Contains(err.Error(), AllowLocalTargetsEnv) {
+			t.Fatalf("zoned link-local relay must require the local opt-in: %v", err)
+		}
+		t.Setenv(AllowLocalTargetsEnv, "1")
+		if _, err := (emailChannel{}).Send(context.Background(), cfg, singleMsg()); err != nil {
+			t.Fatal(err)
+		}
+		if !f.sawCommand("DATA") || !f.sawCommand("QUIT") {
+			t.Fatal("zoned relay did not receive the SMTP transaction")
+		}
+	})
 }
 
 func TestProtectedAddressBoundaries(t *testing.T) {
@@ -302,10 +484,19 @@ func TestProtectedAddressBoundaries(t *testing.T) {
 }
 
 func TestMetadataCannotBecomeAnIntegration(t *testing.T) {
+	t.Setenv(AllowLocalTargetsEnv, "1")
 	for _, raw := range []string{"100.100.100.200", "::ffff:100.100.100.200", "64:ff9b::6464:64c8", "2002:6464:64c8::1"} {
 		if !managementnet.IsMetadata(netip.MustParseAddr(raw)) {
 			t.Errorf("%s not classified as metadata", raw)
 		}
+		endpoint := net.JoinHostPort(raw, "443")
+		t.Setenv(PrivateEndpointsEnv, endpoint)
+		if err := checkDeliveryDial(endpoint, endpoint); err == nil || err.Error() != "refusing delivery to a protected metadata address" {
+			t.Errorf("metadata refusal must not suggest an exception: %v", err)
+		}
+	}
+	if err := checkDeliveryDial("", "100.64.0.42:443"); err == nil || !strings.Contains(err.Error(), "ARTEX_NOTIFY_PRIVATE_ENDPOINTS") {
+		t.Errorf("eligible relay refusal must explain the opt-in: %v", err)
 	}
 	for _, raw := range []string{"100.100.100.199", "100.100.100.201", "fd7a:115c:a1e0::42"} {
 		if managementnet.IsMetadata(netip.MustParseAddr(raw)) {

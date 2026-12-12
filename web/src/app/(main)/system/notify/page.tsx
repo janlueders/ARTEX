@@ -114,6 +114,11 @@ export default function NotifyPage() {
     if (open && !editing) draft.current = form;
   }, [open, editing, form]);
 
+  function setF(patch: Partial<ChannelForm>) {
+    if (!editing) draft.current = { ...form, ...patch };
+    dispatch({ type: "formFieldChanged", patch });
+  }
+
   function openAdd() {
     dispatch({ type: "newChannelOpened", form: draft.current ?? emptyForm(meta?.kinds[0]?.kind ?? "dingtalk") });
   }
@@ -504,7 +509,7 @@ export default function NotifyPage() {
                   value={form.kind}
                   onValueChange={(v) => {
                     // Switching type means switching to a different set of credential fields; the old config cannot be merged in.
-                    dispatch({ type: "formFieldChanged", patch: { kind: v, config: {} } });
+                    setF({ kind: v, config: {} });
                   }}
                   disabled={!!editing}
                 >
@@ -534,7 +539,7 @@ export default function NotifyPage() {
                   id="n-name"
                   placeholder={t("Incident response group / Daily broadcast group")}
                   value={form.name}
-                  onChange={(e) => dispatch({ type: "formFieldChanged", patch: { name: e.target.value } })}
+                  onChange={(e) => setF({ name: e.target.value })}
                 />
               </div>
 
@@ -558,12 +563,7 @@ export default function NotifyPage() {
 
               <div className="grid gap-2">
                 <Label>{t("Delivery timing")}</Label>
-                <Select
-                  value={form.mode}
-                  onValueChange={(v) =>
-                    dispatch({ type: "formFieldChanged", patch: { mode: v as "realtime" | "digest" } })
-                  }
-                >
+                <Select value={form.mode} onValueChange={(v) => setF({ mode: v as "realtime" | "digest" })}>
                   <SelectTrigger>
                     <SelectValue />
                   </SelectTrigger>
@@ -587,7 +587,7 @@ export default function NotifyPage() {
                   min={0}
                   placeholder={defaultRate > 0 ? String(defaultRate) : t("0 = unlimited")}
                   value={form.ratePerMin}
-                  onChange={(e) => dispatch({ type: "formFieldChanged", patch: { ratePerMin: e.target.value } })}
+                  onChange={(e) => setF({ ratePerMin: e.target.value })}
                 />
                 <p className="text-muted-foreground text-xs">
                   {t(
@@ -603,9 +603,7 @@ export default function NotifyPage() {
                     <Label>{t("Minimum severity")}</Label>
                     <Select
                       value={form.minSeverity || "all"}
-                      onValueChange={(v) =>
-                        dispatch({ type: "formFieldChanged", patch: { minSeverity: v === "all" ? "" : v } })
-                      }
+                      onValueChange={(v) => setF({ minSeverity: v === "all" ? "" : v })}
                     >
                       <SelectTrigger>
                         <SelectValue />
@@ -625,7 +623,7 @@ export default function NotifyPage() {
                       id="n-inc"
                       placeholder={"SQL injection\ncommand execution"}
                       value={form.includeText}
-                      onChange={(e) => dispatch({ type: "formFieldChanged", patch: { includeText: e.target.value } })}
+                      onChange={(e) => setF({ includeText: e.target.value })}
                     />
                     <p className="text-muted-foreground text-xs">
                       {t("One keyword per line, matched case-insensitively as a substring. Leave empty for all types.")}
@@ -637,7 +635,7 @@ export default function NotifyPage() {
                       id="n-exc"
                       placeholder={"Information disclosure"}
                       value={form.excludeText}
-                      onChange={(e) => dispatch({ type: "formFieldChanged", patch: { excludeText: e.target.value } })}
+                      onChange={(e) => setF({ excludeText: e.target.value })}
                     />
                     <p className="text-muted-foreground text-xs">
                       {t("Exclusion beats inclusion: an item matching both is excluded.")}
@@ -649,7 +647,7 @@ export default function NotifyPage() {
                       id="n-tasks"
                       placeholder="1, 2, 3"
                       value={form.taskIDsText}
-                      onChange={(e) => dispatch({ type: "formFieldChanged", patch: { taskIDsText: e.target.value } })}
+                      onChange={(e) => setF({ taskIDsText: e.target.value })}
                     />
                   </div>
                   <div className="grid gap-2">
@@ -658,7 +656,7 @@ export default function NotifyPage() {
                       id="n-assets"
                       placeholder="10, 11"
                       value={form.assetIDsText}
-                      onChange={(e) => dispatch({ type: "formFieldChanged", patch: { assetIDsText: e.target.value } })}
+                      onChange={(e) => setF({ assetIDsText: e.target.value })}
                     />
                     <p className="text-muted-foreground text-xs">
                       {t("Empty task/asset = no restriction; when filled, the finding must intersect them.")}
@@ -667,7 +665,7 @@ export default function NotifyPage() {
                   <div className="flex items-center gap-2 text-sm">
                     <Switch
                       checked={form.onStatusChange}
-                      onCheckedChange={(v) => dispatch({ type: "formFieldChanged", patch: { onStatusChange: v } })}
+                      onCheckedChange={(v) => setF({ onStatusChange: v })}
                       aria-label={t("Include status changes")}
                     />
                     {t("Also push when a finding's status changes (realtime mode only)")}
@@ -676,11 +674,7 @@ export default function NotifyPage() {
               </div>
 
               <div className="flex items-center gap-2 text-sm">
-                <Switch
-                  checked={form.enabled}
-                  onCheckedChange={(v) => dispatch({ type: "formFieldChanged", patch: { enabled: v } })}
-                  aria-label={t("Enable")}
-                />
+                <Switch checked={form.enabled} onCheckedChange={(v) => setF({ enabled: v })} aria-label={t("Enable")} />
                 {t("Enable this channel")}
               </div>
             </div>

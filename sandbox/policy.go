@@ -16,9 +16,8 @@ import (
 	"sync"
 	"time"
 
-	"golang.org/x/net/idna"
-
 	"github.com/Autumn-27/artex/internal/managementnet"
+	"golang.org/x/net/idna"
 )
 
 // Metadata and reserved private prefixes denied by default unless explicitly

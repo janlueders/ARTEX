@@ -19,7 +19,10 @@ from disposable per-task **worker** containers (`artex-worker:local`).
 3. **`artex-worker-<id>` (`artex-worker:local`)**: Runs as `10001:10001`,
    `--read-only`, `--cap-drop ALL`, `--security-opt no-new-privileges:true`,
    `--pids-limit 512`, `--memory 2g`, `--cpus 2`, bounded `tmpfs` on `/tmp` and
-   `/home/exec`, mounted **only** with `/app/data/tasks/<id>:/workspace:rw`, and
+   `/home/exec`, mounted **only** with `/app/data/tasks/<id>:/workspace:rw` (plus
+   optional operator-allowlisted read-only binds strictly under `/mnt/extra/<subpath>`,
+   a root-owned prefix on the read-only rootfs outside `/workspace`, when
+   `ARTEX_WORKER_EXTRA_BINDS` and `ARTEX_WORKER_EXTRA_BIND_ROOTS` are configured), and
    attached **only** to the per-task `internal: true` network `artex-task-<id>`.
 4. **`artex-egress-<id>` (`artex-egress-proxy:local`)**: Attached to
    `artex-task-<id>` and `egress-net`. Enforces the task's domain suffix and CIDR
@@ -39,7 +42,9 @@ from disposable per-task **worker** containers (`artex-worker:local`).
    Management overlay ranges `100.64.0.0/10` and `fd7a:115c:a1e0::/48`
    (including mapped/NAT64/6to4 forms) are also denied regardless of scope,
    including by panel tools using `EgressPolicy`. LLM/notification endpoint
-   exceptions do not open task egress. See [management-network destinations](../SECURITY.md#management-network-destinations).
+   exceptions do not open task egress. On upgrade, replace and verify existing
+   task proxies before resuming tasks; a runner restart alone is insufficient.
+   See [management-network destinations](../SECURITY.md#management-network-destinations).
    `ARTEX_TASK_DNS` can pin the proxy's resolver; the worker never resolves
    names. Block rules from the global `asset_intercept_rules` table and the
    task's `action='block'` rows are read into a `deny_rules` list

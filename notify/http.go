@@ -18,7 +18,6 @@ import (
 	"time"
 
 	"github.com/Autumn-27/artex/internal/managementnet"
-	"golang.org/x/net/idna"
 )
 
 // allowLocalTargets decides whether delivering messages to loopback / link-local
@@ -95,13 +94,15 @@ func checkDeliveryDial(endpoint, address string) error {
 	if err != nil {
 		return err
 	}
-	ip := net.ParseIP(host)
-	if ip == nil {
+	addr, err := netip.ParseAddr(host)
+	if err != nil {
 		return fmt.Errorf("cannot parse target address %q", host)
 	}
-	addr, _ := netip.AddrFromSlice(ip)
 	if managementnet.Contains(addr) {
-		if managementnet.IsMetadata(addr) || !privateEndpointAllowed(endpoint) {
+		if managementnet.IsMetadata(addr) {
+			return errors.New("refusing delivery to a protected metadata address")
+		}
+		if !privateEndpointAllowed(endpoint) {
 			return fmt.Errorf("refusing delivery to a protected management network (configure an exact host:port in %s for a self-hosted integration)", PrivateEndpointsEnv)
 		}
 		return nil
@@ -109,6 +110,8 @@ func checkDeliveryDial(endpoint, address string) error {
 	if allowLocalTargets() {
 		return nil
 	}
+	// Strip the interface zone only for classification; the dial keeps it.
+	ip := net.IP(addr.WithZone("").AsSlice())
 	if isBlockedDialIP(ip) {
 		return fmt.Errorf("refusing to deliver to loopback/link-local address %s (if you really need to deliver to a local service, set %s=1)", ip, AllowLocalTargetsEnv)
 	}
@@ -117,7 +120,12 @@ func checkDeliveryDial(endpoint, address string) error {
 
 func normalizedEndpoint(raw string) string {
 	host, port, err := net.SplitHostPort(strings.TrimSpace(raw))
-	if err != nil || host == "" || strings.ContainsAny(host, " \t\r\n/*%@?#[]\\") {
+	if err != nil || host == "" || strings.ContainsAny(host, " \t\r\n/*@?#[]\\") {
+		return ""
+	}
+	// SMTP resolves the original host without IDNA folding. Require ASCII
+	// exception identities; internationalized names must use their A-labels.
+	if strings.ContainsFunc(host, func(r rune) bool { return r > 127 }) {
 		return ""
 	}
 	n, err := strconv.Atoi(port)
@@ -125,11 +133,28 @@ func normalizedEndpoint(raw string) string {
 		return ""
 	}
 	if ip, err := netip.ParseAddr(host); err == nil {
-		host = ip.Unmap().String()
+		// Zones identify interfaces and are case-sensitive. Unmapping a zoned
+		// IPv4-in-IPv6 address would discard its zone and broaden the grant.
+		if ip.Zone() == "" {
+			ip = ip.Unmap()
+		}
+		host = ip.String()
 	} else {
-		host, err = idna.Lookup.ToASCII(strings.TrimSuffix(strings.ToLower(host), "."))
-		if err != nil || host == "" {
+		// A trailing dot disables DNS search; keep it in the exception identity.
+		host = strings.ToLower(host)
+		name := strings.TrimSuffix(host, ".")
+		if len(name) == 0 || len(name) > 253 {
 			return ""
+		}
+		for label := range strings.SplitSeq(name, ".") {
+			if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+				return ""
+			}
+			for _, c := range label {
+				if c != '-' && (c < 'a' || c > 'z') && (c < '0' || c > '9') {
+					return ""
+				}
+			}
 		}
 	}
 	return net.JoinHostPort(host, strconv.Itoa(n))

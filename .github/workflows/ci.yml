@@ -320,6 +320,7 @@ jobs:
       - run: npm run test:markdown
       - run: npm run test:scroll-to-bottom
       - run: npm run test:bounty-mock
+      - run: npm run test:query
       - run: npm run build:static
 
   security-tools:
