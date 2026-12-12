@@ -52,6 +52,7 @@ export function DeliveryList({ channels }: { channels: NotificationChannel[] }) 
   }
 
   const maxPage = Math.max(1, page, Math.ceil(total / pageSize));
+  const emptyLabel = deliveries.isError ? t("Failed to load") : t("No delivery records");
 
   return (
     <div className="flex flex-col gap-3">
@@ -115,7 +116,7 @@ export function DeliveryList({ channels }: { channels: NotificationChannel[] }) 
             {rows.length === 0 ? (
               <TableRow>
                 <TableCell colSpan={7} className="text-muted-foreground py-8 text-center">
-                  {loading ? t("Loading…") : t("No delivery records")}
+                  {loading ? t("Loading…") : emptyLabel}
                 </TableCell>
               </TableRow>
             ) : (

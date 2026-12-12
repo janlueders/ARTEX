@@ -1694,6 +1694,7 @@ CREATE TABLE IF NOT EXISTS coverage_frontier (
     UNIQUE (task_id, surface, risk_area, actor)
 );
 CREATE INDEX IF NOT EXISTS idx_coverage_frontier_task_state ON coverage_frontier(task_id, state, risk_area, surface);
+CREATE INDEX IF NOT EXISTS idx_coverage_frontier_task_asset ON coverage_frontier(task_id, state, asset_id);
 CREATE TABLE IF NOT EXISTS bugbounty_programs (
     task_id BIGINT NOT NULL DEFAULT 0,
     key TEXT NOT NULL,

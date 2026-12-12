@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"net/netip"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -217,8 +216,8 @@ func (s *Server) reapStaleSandboxes(ctx context.Context) int {
 // taskSandboxRunInfo builds the per-task sandbox metadata (including scope
 // domains and CIDRs for the per-task egress proxy) from PostgreSQL.
 func taskSandboxRunInfo(pg *db.DB, dataDir, taskID string) agent.SandboxRunInfo {
-	// A read error leaves the scope narrower, which the deny-by-default proxy
-	// turns into a denial, so the error is not needed here.
+	// A policy error clears the initial grants. Refreshes also return the
+	// error so callers can distinguish an unavailable policy from an empty one.
 	info, _ := taskSandboxRunInfoChecked(pg, dataDir, taskID)
 	info.RefreshScope = func(ctx context.Context) ([]string, []string, error) {
 		if err := ctx.Err(); err != nil {
@@ -229,6 +228,16 @@ func taskSandboxRunInfo(pg *db.DB, dataDir, taskID string) agent.SandboxRunInfo 
 			return nil, nil, err
 		}
 		return fresh.ScopeDomains, fresh.ScopeCIDRs, nil
+	}
+	info.ResolveDeny = func(ctx context.Context) ([]sandbox.DenyRule, error) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		fresh, err := taskSandboxRunInfoChecked(pg, dataDir, taskID)
+		if err != nil {
+			return nil, err
+		}
+		return fresh.DenyRules, nil
 	}
 	info.NetworkAccessRules = func(ctx context.Context) ([]db.AssetInterceptRule, error) {
 		if pg == nil {
@@ -331,47 +340,31 @@ func taskSandboxRunInfoChecked(pg *db.DB, dataDir, taskID string) (agent.Sandbox
 			info.ScopeCIDRs = append(info.ScopeCIDRs, c)
 		}
 	}
-	// Deny rules use the same kinds as the intercept matcher but are stored with
-	// the spelling the sandbox policy compares against: canonicalized here so
-	// the sandbox package does not import db and the two matchers cannot drift.
 	seenDeny := map[string]bool{}
 	ignoredDenyKinds := 0
-	addDeny := func(kind, pattern string) error {
-		pattern = strings.TrimSpace(pattern)
-		if pattern == "" {
-			return fmt.Errorf("deny rule %q has an empty pattern", kind)
+	addDeny := func(r db.AssetInterceptRule) {
+		if !r.Enabled {
+			return
 		}
-		switch kind {
-		case "exact_domain", "fuzzy_domain":
-			pattern = db.CanonicalInterceptDomain(pattern)
-		case "domain_suffix":
-			pattern = db.DomainSuffixPattern(pattern)
-		case "exact_ip":
-			ip, ok := db.CanonicalInterceptIP(pattern)
-			if !ok {
-				return fmt.Errorf("deny rule exact_ip has invalid address %q", pattern)
-			}
-			pattern = ip
-		case "cidr":
-			if _, err := netip.ParsePrefix(pattern); err != nil {
-				return fmt.Errorf("deny rule cidr %q: %w", pattern, err)
-			}
-		default:
-			// exact_url / fuzzy_url / fuzzy_ip have no L3/L4 equivalent. They
-			// still apply at the target gate, but cannot constrain a raw socket.
+		// Apply the same validation as the write path to older stored rules.
+		req := assetInterceptRuleReq{Kind: r.Kind, Pattern: r.Pattern}
+		if err := validateAssetInterceptRuleReq(&req); err != nil {
+			errs = append(errs, fmt.Errorf("deny rule %d: %w", r.ID, err))
+			return
+		}
+		switch req.Kind {
+		case "exact_url", "fuzzy_url", "fuzzy_ip":
+			// URL and fuzzy-IP rules remain enforced by the target gate; they have
+			// no safe L3/L4 representation for a raw socket policy.
 			ignoredDenyKinds++
-			return nil
+			return
 		}
-		if pattern == "" {
-			return fmt.Errorf("deny rule %q has an empty canonical pattern", kind)
-		}
-		key := kind + "\x00" + pattern
+		key := req.Kind + "\x00" + req.Pattern
 		if seenDeny[key] {
-			return nil
+			return
 		}
 		seenDeny[key] = true
-		info.DenyRules = append(info.DenyRules, sandbox.DenyRule{Kind: kind, Pattern: pattern})
-		return nil
+		info.DenyRules = append(info.DenyRules, sandbox.DenyRule{Kind: req.Kind, Pattern: req.Pattern})
 	}
 	var companyIDs []int64
 	seenComp := map[int64]bool{}
@@ -428,29 +421,6 @@ func taskSandboxRunInfoChecked(pg *db.DB, dataDir, taskID string) (agent.Sandbox
 			}
 		}
 	}
-	if rows, err := pg.Query(`SELECT kind, pattern FROM task_intercept_rules WHERE task_id=$1 AND enabled=true AND action='allow'`, tid); err == nil {
-		defer rows.Close()
-		for rows.Next() {
-			var kind, pat string
-			if err := rows.Scan(&kind, &pat); err != nil {
-				errs = append(errs, fmt.Errorf("task_intercept_rules: %w", err))
-			} else {
-				switch kind {
-				case "exact_domain", "domain_suffix":
-					addDom(pat)
-				// The single-address kind is exact_ip (asset_intercept_match.go);
-				// NewEgressPolicy reads a bare address as a host prefix.
-				case "cidr", "exact_ip":
-					addCIDR(pat)
-				}
-			}
-		}
-		if err := rows.Err(); err != nil {
-			errs = append(errs, fmt.Errorf("task_intercept_rules: %w", err))
-		}
-	} else {
-		errs = append(errs, fmt.Errorf("task_intercept_rules: %w", err))
-	}
 	// Global egress allowlist (operator setting, applies to EVERY task): dev/doc/
 	// tooling domains the agent may always reach — GitHub, package registries,
 	// documentation, a DoH resolver, certificate-transparency — merged on top of
@@ -463,44 +433,45 @@ func taskSandboxRunInfoChecked(pg *db.DB, dataDir, taskID string) (agent.Sandbox
 	for _, c := range gcidrs {
 		addCIDR(c)
 	}
-	// Block rules constrain sandbox egress too. The gate unions the global table
-	// (all rows are blocks) with the task's block rows; reading only the task
-	// table here left a globally blocked host reachable by worker Bash (#802).
-	blockReadFailed := false
+	// Read both actions in one query so a concurrent edit cannot split the
+	// task's allow and block decisions across two different snapshots.
+	if block, allow, err := pg.Assets().TaskInterceptRulesSplit(tid); err == nil {
+		for _, r := range allow {
+			if !r.Enabled {
+				continue
+			}
+			switch r.Kind {
+			case "exact_domain", "domain_suffix":
+				addDom(r.Pattern)
+			case "cidr", "exact_ip":
+				addCIDR(r.Pattern)
+			}
+		}
+		for _, r := range block {
+			addDeny(r)
+		}
+	} else {
+		errs = append(errs, fmt.Errorf("task_intercept_rules: %w", err))
+	}
+	// Global asset rules are blocks by definition. Task-level block rules must
+	// reach the same egress policy as the target gate; otherwise worker sockets
+	// can bypass an operator's deny rule (#802).
 	if rules, err := pg.ListAssetInterceptRules(); err == nil {
 		for _, r := range rules {
-			if r.Enabled {
-				if err := addDeny(r.Kind, r.Pattern); err != nil {
-					errs = append(errs, err)
-				}
-			}
+			addDeny(r)
 		}
 	} else {
 		log.Printf("[sandbox] task %s: read global block rules: %v", taskID, err)
 		errs = append(errs, fmt.Errorf("asset_intercept_rules: %w", err))
-		blockReadFailed = true
 	}
-	if block, _, err := pg.Assets().TaskInterceptRulesSplit(tid); err == nil {
-		for _, r := range block {
-			if r.Enabled {
-				if err := addDeny(r.Kind, r.Pattern); err != nil {
-					errs = append(errs, err)
-				}
-			}
-		}
-	} else {
-		log.Printf("[sandbox] task %s: read task block rules: %v", taskID, err)
-		errs = append(errs, fmt.Errorf("task_intercept_rules(block): %w", err))
-		blockReadFailed = true
-	}
-	if blockReadFailed {
-		// Fail closed: without the block set the allowlists would silently
-		// widen egress past a rule the operator believes is enforced.
+	if len(errs) != 0 {
+		// The initial caller can use this value without consulting the error.
+		// Never expose partial grants if reading or validating the policy failed.
 		info.ScopeDomains = nil
 		info.ScopeCIDRs = nil
 	}
 	if ignoredDenyKinds > 0 {
-		log.Printf("[sandbox] task %s: %d block rule(s) have no network-layer equivalent (URL or fuzzy-IP kinds); they still apply at the target gate", taskID, ignoredDenyKinds)
+		log.Printf("[sandbox] task %s: %d block rule(s) have no network-layer equivalent; target gate still enforces them", taskID, ignoredDenyKinds)
 	}
 	sort.Slice(info.DenyRules, func(i, j int) bool {
 		if info.DenyRules[i].Kind != info.DenyRules[j].Kind {
@@ -508,7 +479,6 @@ func taskSandboxRunInfoChecked(pg *db.DB, dataDir, taskID string) (agent.Sandbox
 		}
 		return info.DenyRules[i].Pattern < info.DenyRules[j].Pattern
 	})
-
 	return info, errors.Join(errs...)
 }
 

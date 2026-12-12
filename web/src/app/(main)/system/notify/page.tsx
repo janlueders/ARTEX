@@ -65,22 +65,24 @@ export default function NotifyPage() {
   const queryClient = useQueryClient();
   const metaQuery = useQuery({ queryKey: queryKeys.notifyMeta(), queryFn: api.notifyMeta });
   const meta = metaQuery.data ?? null;
-  const switchWrote = React.useRef(false);
+  // The globals form is seeded once from the loaded data; a later background refetch (window
+  // focus, another mutation's invalidation) must not silently overwrite in-progress edits or an
+  // unsaved draft.
+  const metaSyncedRef = React.useRef(false);
   React.useEffect(() => {
     const m = metaQuery.data;
-    if (!m || !metaQuery.dataUpdatedAt) return;
-    if (switchWrote.current) {
-      switchWrote.current = false;
-      return;
-    }
+    if (!m || !metaQuery.dataUpdatedAt || metaSyncedRef.current) return;
+    metaSyncedRef.current = true;
     dispatch({ type: "globalsChanged", patch: { baseURL: m.public_base_url, digestMin: m.digest_interval_min } });
   }, [metaQuery.data, metaQuery.dataUpdatedAt]);
   useQueryErrorToast(metaQuery, (message) => t("Failed to load notification settings: {error}", { error: message }));
   // The two render limits are not part of /notify/meta; they are only exposed through /api/settings.
   const settingsQuery = useQuery({ queryKey: queryKeys.settings(), queryFn: api.settings });
+  const settingsSyncedRef = React.useRef(false);
   React.useEffect(() => {
     const s = settingsQuery.data;
-    if (!s || !settingsQuery.dataUpdatedAt) return;
+    if (!s || !settingsQuery.dataUpdatedAt || settingsSyncedRef.current) return;
+    settingsSyncedRef.current = true;
     dispatch({
       type: "globalsChanged",
       patch: {
@@ -250,7 +252,6 @@ export default function NotifyPage() {
     onSuccess: (_, on) => {
       void writeQueryData<NotificationMeta>(queryClient, queryKeys.notifyMeta(), (m) => {
         if (!m) return m;
-        switchWrote.current = true;
         return { ...m, enabled: on };
       });
       toast.success(on ? t("Push enabled") : t("Push paused"));
@@ -275,6 +276,7 @@ export default function NotifyPage() {
   });
 
   function submitGlobal() {
+    if (globalDisabled) return;
     // Checked before anything is sent: the backend applies the fields of one PUT in order,
     // so a 400 on a limit would leave the URL and digest interval already saved.
     if (limitInvalid(summaryMax, SUMMARY_LIMIT_MAX)) {
@@ -289,6 +291,11 @@ export default function NotifyPage() {
   }
 
   const globalSaving = toggleGlobal.isPending || saveGlobal.isPending;
+  // Disabled until the initial load of both the base-URL/digest meta and the two render-limit
+  // settings has succeeded (never submit the empty/zero placeholders state.globals starts with),
+  // or while a save is already in flight.
+  const globalReady = metaQuery.isSuccess && settingsQuery.isSuccess;
+  const globalDisabled = !globalReady || globalSaving;
 
   const fields = CHANNEL_FIELDS[form.kind] ?? [];
   const secretKeys = new Set(meta?.kinds.find((k) => k.kind === form.kind)?.secret_keys ?? []);
@@ -353,6 +360,7 @@ export default function NotifyPage() {
             <Label htmlFor="n-base">{t("Link-back URL")}</Label>
             <Input
               id="n-base"
+              disabled={globalDisabled}
               placeholder="https://artex.example.com"
               value={baseURL}
               onChange={(e) => dispatch({ type: "globalsChanged", patch: { baseURL: e.target.value } })}
@@ -365,6 +373,7 @@ export default function NotifyPage() {
             <Label htmlFor="n-digest">{t("Digest interval (minutes)")}</Label>
             <Input
               id="n-digest"
+              disabled={globalDisabled}
               type="number"
               min={1}
               max={1440}
@@ -378,6 +387,7 @@ export default function NotifyPage() {
             <Label htmlFor="n-summary-max">{t("Summary length (characters)")}</Label>
             <Input
               id="n-summary-max"
+              disabled={globalDisabled}
               type="number"
               min={0}
               max={SUMMARY_LIMIT_MAX}
@@ -395,6 +405,7 @@ export default function NotifyPage() {
             <Label htmlFor="n-assets-max">{t("Assets listed per finding")}</Label>
             <Input
               id="n-assets-max"
+              disabled={globalDisabled}
               type="number"
               min={0}
               max={ASSETS_LIMIT_MAX}
@@ -411,8 +422,8 @@ export default function NotifyPage() {
             </p>
           </div>
           <div className="sm:col-span-2">
-            <Button onClick={submitGlobal} disabled={globalSaving}>
-              {t("Save global settings")}
+            <Button onClick={submitGlobal} disabled={globalDisabled}>
+              {globalReady ? t("Save global settings") : t("Loading…")}
             </Button>
           </div>
         </CardContent>

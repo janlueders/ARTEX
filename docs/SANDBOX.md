@@ -46,16 +46,15 @@ from disposable per-task **worker** containers (`artex-worker:local`).
    task proxies before resuming tasks; a runner restart alone is insufficient.
    See [management-network destinations](../SECURITY.md#management-network-destinations).
    `ARTEX_TASK_DNS` can pin the proxy's resolver; the worker never resolves
-   names. Block rules from the global `asset_intercept_rules` table and the
-   task's `action='block'` rows are read into a `deny_rules` list
-   (`exact_domain`, `domain_suffix`, `fuzzy_domain`, `exact_ip`, `cidr`) that is
-   applied **before** the allowlists, including to resolved addresses, so a
-   rule denies even when the host is in scope. Exec and stdio MCP requests
-   both carry the list to the runner, which hands it to the proxy; the panel's
-   own egress policy (WebFetch, the shared browser, HTTP custom tools) applies
-   the same list and refreshes it on every check, so a rule saved while a task
-   is running takes effect without a new run. Logs one JSON line per
-   connection to `/app/data/egress-audit/<id>/egress.jsonl` and stdout.
+   names. A `deny_rules` list (`exact_domain`, `domain_suffix`, `fuzzy_domain`,
+   `exact_ip`, `cidr`) is applied **before** the allowlists and to resolved
+   addresses, so a rule denies even when the host is in scope. Exec and stdio
+   MCP requests both carry the list to the runner, which hands it to the proxy;
+   the panel loads enabled global asset blocks and task-level `action=block`
+   rules into every sandbox run; malformed rules or a failed rule read fail
+   closed. URL-only and fuzzy-IP rules remain enforced by the target gate
+   because they have no safe raw-socket equivalent. Logs one JSON line per connection to
+   `/app/data/egress-audit/<id>/egress.jsonl` and stdout.
 
 ## Running with the sandbox
 

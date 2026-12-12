@@ -39,6 +39,7 @@ import type { WorkspaceEntry, WorkspaceFile } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
 import {
+  downloadFile,
   WorkspaceDocumentPreview,
   WorkspaceImagePreview,
   WorkspaceNoPreview,
@@ -89,6 +90,18 @@ export default function WorkspacePage() {
   );
   const { editor: edit, mkdir } = state;
   const uploadRef = React.useRef<HTMLInputElement>(null);
+  const pendingRead = React.useRef<AbortController | null>(null);
+
+  const hasPendingChanges = Boolean(edit?.dirty || edit?.saving);
+  React.useEffect(() => {
+    if (!hasPendingChanges) return;
+    const warn = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = true;
+    };
+    window.addEventListener("beforeunload", warn);
+    return () => window.removeEventListener("beforeunload", warn);
+  }, [hasPendingChanges]);
 
   const crumbs = React.useMemo(() => {
     const parts = path ? path.split("/") : [];
@@ -102,30 +115,48 @@ export default function WorkspacePage() {
   }, [path]);
 
   const openFile = (e: WorkspaceEntry) => {
+    pendingRead.current?.abort();
     // An image skips /workspace/read, which would read up to 2 MiB only to report it as binary.
     if (workspaceImageType(e.path) || workspaceOfficePreviewType(e.path)) {
       dispatch({ type: "fileOpened", file: { path: e.path, size: e.size, binary: true } });
       return;
     }
+    const controller = new AbortController();
+    pendingRead.current = controller;
     api
-      .workspaceRead(e.path)
-      .then((f) => dispatch({ type: "fileOpened", file: f }))
-      .catch((err) => toast.error(t("Failed to open file: {error}", { error: (err as Error).message })));
+      .workspaceRead(e.path, controller.signal)
+      .then((file) => {
+        if (!controller.signal.aborted) dispatch({ type: "fileOpened", file });
+      })
+      .catch((err) => {
+        if (!controller.signal.aborted)
+          toast.error(t("Failed to open file: {error}", { error: (err as Error).message }));
+      });
+  };
+
+  const closeEditor = () => {
+    if (edit?.saving) {
+      toast.info(t("Saving…"));
+      return;
+    }
+    if (hasPendingChanges && !window.confirm(t("Discard unsaved changes?"))) return;
+    dispatch({ type: "editorClosed" });
   };
 
   const saveFile = () => {
-    if (!edit) return;
-    dispatch({ type: "saveStarted" });
+    if (!edit?.dirty || edit.saving) return;
+    const snapshot = { content: edit.content };
+    dispatch({ type: "saveStarted", snapshot });
     api
-      .workspaceWrite(edit.file.path, edit.content)
+      .workspaceWrite(edit.file.path, snapshot.content)
       .then(() => {
         toast.success(t("Saved"));
-        dispatch({ type: "saveSucceeded" });
+        dispatch({ type: "saveSucceeded", snapshot });
         reload();
       })
       .catch((err) => {
         toast.error(t("Save failed: {error}", { error: (err as Error).message }));
-        dispatch({ type: "saveFailed" });
+        dispatch({ type: "saveFailed", snapshot });
       });
   };
 
@@ -296,6 +327,7 @@ export default function WorkspacePage() {
   }, [selectedEntries, reload]);
 
   const view = edit && sheetView(edit.file);
+  const syncStatus = edit?.dirty ? t("Unsaved changes") : t("In sync");
 
   return (
     <div className="flex flex-col gap-4">
@@ -363,12 +395,27 @@ export default function WorkspacePage() {
               </TableRow>
             </TableHeader>
             <TableBody>
-              {entries.length === 0 && (
+              {listQuery.isError ? (
                 <TableRow>
-                  <TableCell colSpan={5} className="text-muted-foreground py-10 text-center text-sm">
-                    {loading ? t("Loading…") : t("Empty directory")}
+                  <TableCell colSpan={5} className="py-10 text-center text-sm">
+                    <p role="alert" className="text-destructive">
+                      {t("Failed to read directory: {error}", {
+                        error: listQuery.error instanceof Error ? listQuery.error.message : String(listQuery.error),
+                      })}
+                    </p>
+                    <Button className="mt-2" size="sm" variant="outline" onClick={reload}>
+                      {t("Retry")}
+                    </Button>
                   </TableCell>
                 </TableRow>
+              ) : (
+                entries.length === 0 && (
+                  <TableRow>
+                    <TableCell colSpan={5} className="text-muted-foreground py-10 text-center text-sm">
+                      {loading ? t("Loading…") : t("Empty directory")}
+                    </TableCell>
+                  </TableRow>
+                )
               )}
               {entries.map((e) => {
                 const isSelected = selectedPaths.has(e.path);
@@ -405,13 +452,7 @@ export default function WorkspacePage() {
                             size="icon"
                             className="size-7"
                             title={t("Download")}
-                            onClick={() =>
-                              api
-                                .workspaceDownload(e.path)
-                                .catch((err) =>
-                                  toast.error(t("Download failed: {error}", { error: (err as Error).message })),
-                                )
-                            }
+                            onClick={() => downloadFile(e.path)}
                           >
                             <DownloadIcon className="size-3.5" />
                           </Button>
@@ -436,7 +477,7 @@ export default function WorkspacePage() {
       </Card>
 
       {/* File view / edit */}
-      <Sheet open={edit !== null} onOpenChange={(o) => !o && dispatch({ type: "editorClosed" })}>
+      <Sheet open={edit !== null} onOpenChange={(open) => !open && closeEditor()}>
         <SheetContent side="right" className="flex w-full flex-col gap-0 p-0 data-[side=right]:sm:max-w-2xl">
           {edit && (
             <>
@@ -525,14 +566,14 @@ export default function WorkspacePage() {
                     </TabsContent>
                   </Tabs>
                   <SheetFooter className="flex-row items-center justify-between border-t p-3">
-                    <span className="text-muted-foreground text-xs">
-                      {edit.dirty ? t("Unsaved changes") : t("In sync")}
+                    <span role="status" className="text-muted-foreground text-xs">
+                      {edit.saving ? t("Saving…") : syncStatus}
                     </span>
                     <div className="flex gap-2">
-                      <Button variant="outline" onClick={() => api.workspaceDownload(edit.file.path)}>
+                      <Button variant="outline" onClick={() => downloadFile(edit.file.path)}>
                         <DownloadIcon /> {t("Download")}
                       </Button>
-                      <Button onClick={saveFile} disabled={!edit.dirty || edit.saving}>
+                      <Button onClick={saveFile} disabled={!edit.dirty || edit.saving !== null}>
                         <SaveIcon /> {edit.saving ? t("Saving…") : t("Save")}
                       </Button>
                     </div>

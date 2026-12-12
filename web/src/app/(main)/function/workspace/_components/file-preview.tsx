@@ -63,7 +63,7 @@ import {
   tryPrettyJson,
 } from "../_state/syntax-highlight";
 
-function downloadFile(path: string) {
+export function downloadFile(path: string) {
   api
     .workspaceDownload(path)
     .catch((err) => toast.error(t("Download failed: {error}", { error: (err as Error).message })));

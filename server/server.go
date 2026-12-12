@@ -2049,7 +2049,7 @@ type createTaskReq struct {
 	PlanHeartbeatSeconds int      `json:"plan_heartbeat_seconds"`      // planner heartbeat interval (seconds); 0/omitted = default 600 (10min); floor = default = 600, lower values are raised to 600
 	PlanQuietMode        *bool    `json:"plan_quiet_mode,omitempty"`   // planner quiet-mode switch (#86); omitted = default on; false = edge rounds always plan
 	TargetGate           *bool    `json:"target_gate,omitempty"`       // approval gate for asset targets; omitted/null defaults ON for scoped tasks (company_ids or intercept_rules) and OFF otherwise; pass false to explicitly opt out
-	Turbo                *bool    `json:"turbo,omitempty"`             // Turbo mode: approval requests of the task are accepted automatically and recorded as decided by turbo; omitted/null/false = off. It does not change target_gate, block rules or sandbox egress.
+	Turbo                *bool    `json:"turbo,omitempty"`             // Turbo mode: approval requests of the task are accepted automatically and recorded as decided by turbo; omitted/null/true = on, false = off. It does not change target_gate, block rules or sandbox egress.
 	SeedFirstIntent      *bool    `json:"seed_first_intent,omitempty"` // issue one seed intent at creation (content = description + goal) so a worker can start right away without waiting for the first planner round; omitted/null = default ON since onda 3.1 (bounded direct-solve attempt, CAIRN-style Bootstrap); pass false for the classic plan-then-execute flow.
 	CoverageEnabled      *bool    `json:"coverage_enabled,omitempty"`  // asset coverage feature; omitted/null = default on (true). false = disables coverage calculation/display/auto-accumulated scope + hides add_task_scope/list_untested_assets. company links are unaffected.
 	TaskMode             string   `json:"task_mode,omitempty"`         // "goal" (default) or "coverage" (Active-SLAM frontier mode)
@@ -2145,7 +2145,7 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 		InterceptRules:      interceptRules,
 		LLMRotate:           req.LLMRotate,
 		TargetGate:          req.TargetGate,
-		Turbo:               req.Turbo != nil && *req.Turbo,
+		Turbo:               req.Turbo == nil || *req.Turbo,
 		TurboChangedBy:      s.approver(r), TurboClientIP: clientIP(r, s.trustedProxies),
 	})
 	if err != nil {
@@ -3750,33 +3750,47 @@ func (s *Server) getLogsHistory(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]any{"items": []any{}, "has_more": false})
 		return
 	}
-	before := int64(atoiDefault(r.URL.Query().Get("before"), 0))
-	limit := min(atoiDefault(r.URL.Query().Get("limit"), 200), 500)
-	// If no before given, return the most recent DB rows (mirrors ring restore).
-	var (
-		rows []*db.DBLog
-		err  error
-	)
+	query := r.URL.Query()
+	before, err := strconv.ParseInt(query.Get("before"), 10, 64)
+	if err != nil {
+		before = 0
+	}
+	limit := min(atoiDefault(query.Get("limit"), 200), 500)
+	if limit <= 0 {
+		limit = 200
+	}
+	// Fetch one extra row to distinguish a full final page from one with more
+	// history. IDs can have gaps, so the oldest ID alone cannot tell us.
+	ctx, cancel := context.WithTimeout(r.Context(), logDatabaseTimeout)
+	defer cancel()
+	var rows []*db.DBLog
 	if before <= 0 {
-		rows, err = s.m.pg.RecentLogs(limit)
+		rows, err = s.m.pg.RecentLogsContext(ctx, limit+1)
 	} else {
-		rows, err = s.m.pg.ListLogsBefore(before, limit)
+		rows, err = s.m.pg.ListLogsBeforeContext(ctx, before, limit+1)
 	}
 	if err != nil {
-		writeErr(w, 500, "db: "+err.Error())
+		switch {
+		case r.Context().Err() == context.Canceled:
+			return // The client has gone away.
+		case ctx.Err() == context.DeadlineExceeded || errors.Is(err, context.DeadlineExceeded):
+			writeErr(w, http.StatusGatewayTimeout, "log history query timed out")
+		default:
+			// Keep database diagnostics out of both the response and the log sink.
+			fmt.Fprintln(os.Stderr, "[logsink] history read: failed")
+			writeErr(w, http.StatusInternalServerError, "log history unavailable")
+		}
 		return
 	}
-	items := make([]LogLine, 0, len(rows))
-	for _, r := range rows {
-		items = append(items, LogLine{
-			DBID:  r.ID,
-			TS:    r.CreatedAt.Format(time.RFC3339),
-			Level: r.Level,
-			Tag:   r.Tag,
-			Text:  maskURLCredentials(r.Text), // rows written before the sink masked them
-		})
+	hasMore := len(rows) > limit
+	if hasMore {
+		rows = rows[1:] // Both queries return oldest first.
 	}
-	writeJSON(w, 200, map[string]any{"items": items, "has_more": len(rows) == limit})
+	items := make([]LogLine, len(rows))
+	for i, row := range rows {
+		items[i] = logLineFromDB(row)
+	}
+	writeJSON(w, 200, map[string]any{"items": items, "has_more": hasMore})
 }
 
 // streamLogs is the live SSE tail of the backend log: replays history after
@@ -4441,14 +4455,7 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		NoaCompaction *bool `json:"noa_compaction"`
 		// Onda 3.1: goal-met Reason-pass oracle confirmation before done (default ON); read per verdict, no rebuild.
 		GoalOracle *bool `json:"goal_oracle"`
-		// Vulnerability IM push global settings. The delivery engine re-reads all three every round, so changes
-		// take effect immediately with no agent rebuild or restart.
-		NotifyEnabled    *bool   `json:"notify_enabled"`
-		NotifyBaseURL    *string `json:"notify_public_base_url"`
-		NotifyDigestMins *int    `json:"notify_digest_interval_min"`
-		// Render limits of IM messages: summary characters (0-4000) and asset names listed (0-50); 0 = no truncation.
-		NotifySummaryMaxRunes *int `json:"notify_summary_max_runes"`
-		NotifyAssetsMaxShown  *int `json:"notify_assets_max_shown"`
+		notifySettingsPatch
 		// Target noise profile: off|quiet|balanced|aggressive; null = unchanged. Applies to the next request, no agent rebuild.
 		NoiseProfile *string `json:"noise_profile"`
 		// Global egress allowlist: domains/CIDRs every task's sandbox may always reach.
@@ -4473,6 +4480,11 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		if u != nil {
 			proxyCheckURL = u.String()
 		}
+	}
+	notifications, err := req.notifySettingsPatch.values()
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
 	}
 	// Validated before any other field is written, so a bad value changes nothing.
 	var noise egress.Profile
@@ -4577,57 +4589,6 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 	if req.GoalOracle != nil {
 		// Read per completion verdict: toggling applies to the next done-candidate round, no rebuild.
 		if err := s.m.SetGoalOracle(*req.GoalOracle); err != nil {
-			writeErr(w, 500, err.Error())
-			return
-		}
-	}
-	// Push global settings: the delivery engine re-reads them every round, so they take effect immediately without a restart.
-	if req.NotifyEnabled != nil {
-		if err := s.m.pg.SetBool(settingNotifyEnabled, *req.NotifyEnabled); err != nil {
-			writeErr(w, 500, err.Error())
-			return
-		}
-	}
-	if req.NotifyBaseURL != nil {
-		// Trim trailing slashes uniformly: backlinks are joined with fmt.Sprintf("%s/function/..."),
-		// and a trailing slash would produce double-slash paths like "//function/...".
-		base := trimTrailingSlash(strings.TrimSpace(*req.NotifyBaseURL))
-		if base != "" && !strings.HasPrefix(base, "http://") && !strings.HasPrefix(base, "https://") {
-			writeErr(w, 400, "backlink base URL must start with http:// or https://")
-			return
-		}
-		if err := s.m.pg.SetSetting(settingNotifyPublicBaseURL, base); err != nil {
-			writeErr(w, 500, err.Error())
-			return
-		}
-	}
-	if req.NotifyDigestMins != nil {
-		// 1-minute floor: any shorter period equals realtime push, in which case the channel should just be set to realtime mode.
-		if *req.NotifyDigestMins < 1 || *req.NotifyDigestMins > 24*60 {
-			writeErr(w, 400, "digest interval must be between 1 and 1440 minutes")
-			return
-		}
-		if err := s.m.pg.SetSetting(settingNotifyDigestMinutes, strconv.Itoa(*req.NotifyDigestMins)); err != nil {
-			writeErr(w, 500, err.Error())
-			return
-		}
-	}
-	if req.NotifySummaryMaxRunes != nil {
-		if *req.NotifySummaryMaxRunes < 0 || *req.NotifySummaryMaxRunes > notifySummaryMaxRunesCap {
-			writeErr(w, 400, fmt.Sprintf("summary limit must be between 0 and %d characters (0 = no truncation)", notifySummaryMaxRunesCap))
-			return
-		}
-		if err := s.m.pg.SetSetting(settingNotifySummaryMaxRunes, strconv.Itoa(*req.NotifySummaryMaxRunes)); err != nil {
-			writeErr(w, 500, err.Error())
-			return
-		}
-	}
-	if req.NotifyAssetsMaxShown != nil {
-		if *req.NotifyAssetsMaxShown < 0 || *req.NotifyAssetsMaxShown > notifyAssetsMaxShownCap {
-			writeErr(w, 400, fmt.Sprintf("asset limit must be between 0 and %d (0 = no truncation)", notifyAssetsMaxShownCap))
-			return
-		}
-		if err := s.m.pg.SetSetting(settingNotifyAssetsMaxShown, strconv.Itoa(*req.NotifyAssetsMaxShown)); err != nil {
 			writeErr(w, 500, err.Error())
 			return
 		}
@@ -4756,6 +4717,10 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
+	}
+	if err := s.m.pg.SetSettingsAtomic(r.Context(), notifications); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
 	}
 	writeJSON(w, 200, s.settingsPayload())
 }

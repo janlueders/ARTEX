@@ -93,7 +93,7 @@ export const initialCreateTaskForm: CreateTaskForm = {
   coverageProfile: "web_api",
   interceptRules: [],
   targetGateMode: "auto",
-  turbo: false,
+  turbo: true,
   credentials: [],
 };
 
