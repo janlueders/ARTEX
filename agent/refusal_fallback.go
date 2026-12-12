@@ -250,11 +250,25 @@ func requestModel(req *http.Request) string {
 	return m.Model
 }
 
+// refusalCategoryCyber is Anthropic's observed stop_details.category for the
+// "cyber" safety classifier this whole ladder exists to work around (see the
+// package doc above): pentest-flavored prompts rejected on some Claude models
+// while an identical payload is accepted on others. Scoping the
+// offensive-step escalation below to exactly this category — not to any
+// refusal reason — matters: an unscoped escalation retries ANY safety
+// refusal on a stronger model with the refused content echoed back as a
+// prior assistant turn (buildPrefillEcho, a prefill-continuation pattern).
+// Applied to a refusal the "cyber" workaround was never meant to touch, that
+// automatically routes around a safety boundary instead of respecting it.
+const refusalCategoryCyber = "cyber"
+
 // ladderTarget is the onda 1 matrix: a model that offered a credit is retried
 // on the only model allowed to spend it; an opus refusal is terminal by
-// definition (nothing above it); an offensive step without credit escalates to
-// the strongest classifier-tolerant model; everything else drops to the env
-// fallback.
+// definition (nothing above it); an offensive step whose refusal is the
+// "cyber" classifier's own, without a credit, escalates to the strongest
+// classifier-tolerant model; everything else — including an offensive step
+// refused for any OTHER or unstated reason — drops to the env fallback,
+// exactly like a non-offensive step would.
 func ladderTarget(model string, cat StepCategory, sig refusalSignal, fallback string) string {
 	if sig.creditToken != nil && model == modelSonnet55 {
 		return modelSonnet5
@@ -262,7 +276,7 @@ func ladderTarget(model string, cat StepCategory, sig refusalSignal, fallback st
 	if model == modelOpus48 {
 		return fallback
 	}
-	if cat == StepOffensive {
+	if cat == StepOffensive && sig.category == refusalCategoryCyber {
 		return modelOpus48
 	}
 	return fallback

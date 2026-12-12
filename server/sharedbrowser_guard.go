@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/url"
+	"regexp"
 	"strings"
 
 	"github.com/Autumn-27/artex/agent"
@@ -185,6 +186,15 @@ func (t *sharedBrowserTool) Call(ctx context.Context, in json.RawMessage, tc *ac
 // invocation and enforces the task's sandbox.EgressPolicy (deny by default;
 // blocks non-scope IPs, IMDS, loopback, RFC1918, non-scope domains, and
 // dangerous schemes like file:// or chrome://).
+//
+// This is a static, best-effort pre-check of the tool call's own JSON input: it
+// cannot see a URL/host a tool like evaluate/run_code only constructs at
+// runtime (string concatenation, decoding, a computed index), and even a caught
+// URL is re-resolved independently by the real browser process when it
+// connects (a TOCTOU/DNS-rebinding window this check cannot close). It is
+// defense-in-depth, not network-level containment; see SECURITY.md's "Agent
+// Process Isolation" section for the actual boundary (sandbox-mode execution
+// only — a shared/external browser must be kept behind its own network policy).
 func sandboxCheckBrowserInput(ctx context.Context, toolName string, raw json.RawMessage) error {
 	info, _ := agent.ResolveSandboxRunInfo(ctx)
 	policy, err := sandbox.NewEgressPolicy(info.TaskID, info.ScopeDomains, info.ScopeCIDRs, nil)
@@ -202,6 +212,21 @@ func sandboxCheckBrowserInput(ctx context.Context, toolName string, raw json.Raw
 	}
 	return nil
 }
+
+// embeddedURLPattern finds a scheme://host[...] run anywhere inside a string,
+// not just at its start: a tool argument that is JS source (evaluate/run_code)
+// carries its target URL as a literal inside the code, e.g.
+// "() => fetch('http://169.254.169.254/latest/meta-data/...')" — a prefix-only
+// check on the whole string never matches that, since the string starts with
+// "() =>", not the scheme.
+var embeddedURLPattern = regexp.MustCompile(`(?i)(?:https?|wss?|file|chrome|javascript):(?://)?[^\s'"` + "`" + `<>\\]+`)
+
+// embeddedIPv4Pattern finds a bare dotted-quad IPv4 literal anywhere in a
+// string, for the same reason: "fetch('169.254.169.254/...')" or a scheme and
+// the IMDS address built as separate concatenated literals both still leave
+// the bare IP itself as one contiguous token the scheme-prefixed pattern alone
+// would miss.
+var embeddedIPv4Pattern = regexp.MustCompile(`\b(?:(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\.){3}(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\b`)
 
 func extractBrowserInputURLs(toolName string, raw json.RawMessage) []string {
 	var parsed any
@@ -246,6 +271,16 @@ func extractBrowserInputURLs(toolName string, raw json.RawMessage) []string {
 				strings.HasPrefix(low, "file://") || strings.HasPrefix(low, "chrome://") ||
 				strings.HasPrefix(low, "javascript:") || (navTool && strings.Contains(s, "://")) {
 				add(s)
+				return
+			}
+			// The string isn't itself a URL, but it may be source code or a
+			// template that carries one as a literal (evaluate/run_code, or any
+			// other free-form field): scan its content, not just its prefix.
+			for _, m := range embeddedURLPattern.FindAllString(x, -1) {
+				add(m)
+			}
+			for _, ip := range embeddedIPv4Pattern.FindAllString(x, -1) {
+				add("http://" + ip)
 			}
 		}
 	}

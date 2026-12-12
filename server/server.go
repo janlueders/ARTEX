@@ -4512,7 +4512,7 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, 500, err.Error())
 			return
 		}
-		egress.SetProfile(noise)
+		egress.SetProfilePreservingLockout(noise)
 	}
 	// Triage settings are checked before either is stored. A profile id that does
 	// not exist resolves to "off" at run time, which reads as a broken dedup rather

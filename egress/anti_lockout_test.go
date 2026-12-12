@@ -81,3 +81,66 @@ func TestHostStatusCountersAndMoneyWindowViaTransport(t *testing.T) {
 		t.Fatalf("untouched host pacing = %g rps, want configured %g", eff.RPS, p.RPS)
 	}
 }
+
+// Regression test for the PR#1297 security-audit finding: the settings-PATCH
+// handler called plain SetProfile, which builds a brand-new governor with
+// empty per-host state and swaps it in for EVERY host in the process — so an
+// operator changing the global noise profile for one task instantly
+// discarded the active 429/503 backoff (notBefore), the cumulative status
+// counters and the money-window of every OTHER host too, including one
+// currently inside backoff, whose very next request after the swap went out
+// immediately with no wait at all. The fix, SetProfilePreservingLockout, is
+// what that handler now calls; plain SetProfile (used at startup and
+// throughout the rest of the test suite) is deliberately left as a hard
+// reset.
+func TestSetProfilePreservingLockoutCarriesOverActiveBackoffAndMoneyWindow(t *testing.T) {
+	keepProfile(t)
+
+	lockedKey := "backoff.example"
+	moneyKey := "money.example"
+	untouchedKey := "never-touched.example"
+
+	g := SetProfile(Profile{Name: "t7", RPS: 500, Burst: 500, MaxPerHost: 50, MaxGlobal: 50})
+
+	lockedBackoff := time.Now().Add(30 * time.Minute)
+	moneyUntil := time.Now().Add(30 * time.Minute)
+
+	locked := g.host(lockedKey)
+	locked.notBefore = lockedBackoff
+	locked.count429 = 2
+	locked.count503 = 1
+
+	moneyHost := g.host(moneyKey)
+	moneyHost.moneyHits = 3
+	moneyHost.moneyWindowUntil = moneyUntil
+
+	// An operator changes the profile for an entirely unrelated reason (a
+	// different task, a different host). This must not wipe the backoff,
+	// counters or money window either host above is currently inside.
+	fresh := SetProfilePreservingLockout(Profiles["aggressive"])
+
+	after := fresh.host(lockedKey)
+	if !after.notBefore.Equal(lockedBackoff) {
+		t.Fatalf("SetProfile changed an active 429 backoff deadline: got %v, want %v", after.notBefore, lockedBackoff)
+	}
+	if after.count429 != 2 || after.count503 != 1 {
+		t.Fatalf("SetProfile reset the cumulative status counters: got 429=%d 503=%d, want 2/1", after.count429, after.count503)
+	}
+
+	afterMoney := fresh.host(moneyKey)
+	if !afterMoney.moneyWindowUntil.Equal(moneyUntil) {
+		t.Fatalf("SetProfile discarded an active money-window: got %v, want %v", afterMoney.moneyWindowUntil, moneyUntil)
+	}
+	if afterMoney.moneyHits != 3 {
+		t.Fatalf("SetProfile reset moneyHits: got %d, want 3", afterMoney.moneyHits)
+	}
+
+	// A host that was never rate-limited is correctly left out: SetProfile
+	// must not manufacture anti-lockout state that was never there.
+	fresh.mu.Lock()
+	_, ok := fresh.hosts[untouchedKey]
+	fresh.mu.Unlock()
+	if ok {
+		t.Fatal("SetProfile manufactured host state for a host that was never touched")
+	}
+}

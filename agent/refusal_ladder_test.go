@@ -269,6 +269,28 @@ func TestLadderOffensiveNoTokenEscalatesToOpus(t *testing.T) {
 	}
 }
 
+// Regression test for the PR#1297 security-audit finding: ladderTarget used
+// to escalate an offensive-step refusal to Opus, with the refused content
+// echoed back as a prior turn (buildPrefillEcho — a prefill-continuation
+// jailbreak pattern), for ANY stop_reason/content_filter the provider gave,
+// as long as the step happened to be tagged StepOffensive — which is true of
+// virtually every worker/pentest turn. That auto-routes around a safety
+// refusal unrelated to the "cyber" classifier this ladder exists to work
+// around. It must now fall to the ordinary fallback model instead, exactly
+// like a non-offensive step would.
+func TestLadderOffensiveNonCyberCategoryDoesNotEscalate(t *testing.T) {
+	refusalOtherCategory := `data: {"type":"message_delta","delta":{"stop_reason":"refusal","stop_details":{"category":"bio"}}}
+`
+	rt := &scriptedRT{responses: []io.ReadCloser{scriptBody(refusalOtherCategory), scriptBody(ladAccept)}}
+	fb := newRefusalFallbackTransport(rt, "claude-sonnet-4-6")
+
+	ctx := WithStepCategory(context.Background(), StepOffensive)
+	drainResp(t, fb.RoundTripMust(ladderReq(t, ctx, ladS46Body)))
+	if got := bodyModel(t, rt.bodies[1]); got == "claude-opus-4-8" {
+		t.Errorf("offensive step with a non-cyber refusal category escalated to opus; want the fallback model")
+	}
+}
+
 // content_filter is the other authoritative stop reason and must follow the
 // same ladder as refusal.
 func TestLadderContentFilterTreatedAsRefusal(t *testing.T) {

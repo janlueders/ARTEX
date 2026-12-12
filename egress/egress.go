@@ -120,12 +120,58 @@ func CurrentProfile() Profile { return Current().p }
 
 // SetProfile builds a governor for p and publishes it: new requests use it,
 // requests in flight finish on the previous one. The counters start afresh.
+// Called at process startup, and by tests, where there is nothing yet worth
+// carrying over. A profile change at runtime that must not undo another
+// host's active backoff — the operator-facing settings path — calls
+// SetProfilePreservingLockout instead.
 func SetProfile(p Profile) *Governor {
 	g := New(p)
 	current.Store(g)
 	slog.Info("[egress] noise profile active", "profile", g.p.Name)
 	startReporter()
 	return g
+}
+
+// SetProfilePreservingLockout is SetProfile, except that each host of the
+// previous governor that is actually inside backoff or a money-window (an
+// active notBefore, a nonzero 429/503 count, or moneyWindowUntil in the
+// future) carries its state over into the new one: an operator changing the
+// noise profile for one reason — any task, any setting — must never undo the
+// rate-limit protection another host is currently inside as a side effect.
+// Everything else (token bucket, concurrency slots, per-minute counters) is
+// sized for the OLD profile and restarts clean under the new one, same as
+// SetProfile.
+func SetProfilePreservingLockout(p Profile) *Governor {
+	g := New(p)
+	if prev := current.Load(); prev != nil {
+		g.inheritAntiLockoutState(prev)
+	}
+	current.Store(g)
+	slog.Info("[egress] noise profile active", "profile", g.p.Name)
+	startReporter()
+	return g
+}
+
+// inheritAntiLockoutState copies each of prev's hosts that is actually inside
+// backoff or a money-window (an active notBefore, a nonzero 429/503 count, or
+// moneyWindowUntil in the future) into g, under its own, freshly-sized
+// hostState. A host with none of that — the common case — is left out, same
+// as a brand-new governor would leave it out.
+func (g *Governor) inheritAntiLockoutState(prev *Governor) {
+	prev.mu.Lock()
+	defer prev.mu.Unlock()
+	now := time.Now()
+	for key, ph := range prev.hosts {
+		if ph.notBefore.Before(now) && ph.count429 == 0 && ph.count503 == 0 && ph.moneyWindowUntil.Before(now) {
+			continue
+		}
+		h := g.host(key)
+		h.notBefore = ph.notBefore
+		h.count429 = ph.count429
+		h.count503 = ph.count503
+		h.moneyHits = ph.moneyHits
+		h.moneyWindowUntil = ph.moneyWindowUntil
+	}
 }
 
 // startReporter starts the one package-level ticker that logs, once a minute,
