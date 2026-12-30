@@ -152,7 +152,8 @@ func TestCurrentForSkipsExcludedAgentBinding(t *testing.T) {
 	if err != nil {
 		db.SkipPGUnavailable(t, err)
 	}
-	defer m.Close()
+	// Registered first, so it runs after the cleanups that still need the database.
+	t.Cleanup(func() { m.Close() })
 
 	prefix := fmt.Sprintf("b2-%d", time.Now().UnixNano())
 	bindID, err := m.pg.SaveProfile(&db.LLMProfile{
@@ -182,7 +183,7 @@ func TestCurrentForSkipsExcludedAgentBinding(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	s := &Server{m: m, provCache: newLLMProviderCache(), bindExcluded: map[bindExclusionKey]map[int64]bool{}}
+	s := &Server{m: m, provByProfile: map[int64]*provEntry{}, bindExcluded: map[bindExclusionKey]map[int64]bool{}}
 	rt := &taskLLMRuntime{s: s, taskID: task.ID, agentKey: "worker"}
 
 	sel, err := rt.currentFor(context.Background())

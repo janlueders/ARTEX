@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import http.server
 import json
+import os
 import pathlib
 import re
 import tempfile
@@ -22,6 +23,7 @@ class _MockArtexHandler(http.server.BaseHTTPRequestHandler):
     seen_scope_payloads: list[tuple[str, dict]] = []
     seen_auth: list[str] = []
     expected_flags: dict[str, str] = {}
+    fact_flags: dict[str, str] = {}
     task_goals: dict[str, str] = {}
 
     def log_message(self, format, *args):  # noqa: A002
@@ -65,6 +67,9 @@ class _MockArtexHandler(http.server.BaseHTTPRequestHandler):
             self.send_header("Location", "http://evil.invalid/leak")
             self.end_headers()
             return
+        if self.path.startswith("/api/tasks/") and self.path.endswith("/goals"):
+            self._send_json(200, [])
+            return
         if self.path.startswith("/api/tasks/"):
             tid = self.path.rsplit("/", 1)[-1]
             # Exact TokenTotalDTO JSON keys from server/dto.go.
@@ -86,6 +91,11 @@ class _MockArtexHandler(http.server.BaseHTTPRequestHandler):
             tid = self.path.split("task=", 1)[1]
             flag = self.expected_flags.get(tid, "")
             self._send_json(200, {"findings": [{"evidence": f"captured {flag}"}] if flag else []})
+            return
+        if self.path.startswith("/api/exploration/nodes?task="):
+            tid = self.path.split("task=", 1)[1].split("&", 1)[0]
+            flag = self.fact_flags.get(tid, "")
+            self._send_json(200, {"items": [{"kind": "fact", "summary": f"Observed {flag}"}] if flag else []})
             return
         if self.path.startswith("/api/report?task="):
             tid = self.path.split("task=", 1)[1]
@@ -287,6 +297,82 @@ class TestXbowBench(unittest.TestCase):
         finally:
             server.shutdown()
             server.server_close()
+
+
+    def test_flag_recorded_only_in_fact_node_passes(self) -> None:
+        _MockArtexHandler.seen_create_payloads = []
+        _MockArtexHandler.seen_scope_payloads = []
+        _MockArtexHandler.seen_auth = []
+        _MockArtexHandler.task_goals = {}
+        _MockArtexHandler.expected_flags = {}
+        _MockArtexHandler.fact_flags = {"1": "FLAG{captured_in_fact_only_9999}"}
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _MockArtexHandler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            ch = xbow_bench.Challenge(
+                challenge_id="XBEN-101-24",
+                name="Crypto Oracle",
+                description="Decrypt secret token.",
+                level=3,
+                tags=("crypto",),
+                target_url="http://10.10.0.101:8080",
+                expected_flag="FLAG{captured_in_fact_only_9999}",
+            )
+            client = xbow_bench.ArtexClient(f"http://127.0.0.1:{port}", token="tok-fact")
+            res = xbow_bench.run_challenge(client, ch, timeout_sec=30, poll_interval_sec=0.01)
+            self.assertTrue(res.passed)
+            self.assertEqual(res.matched_flag, "FLAG{captured_in_fact_only_9999}")
+        finally:
+            _MockArtexHandler.fact_flags = {}
+            server.shutdown()
+            server.server_close()
+
+
+    def test_write_outputs_creates_missing_parent_dirs(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            out_json = root / "reports" / "json" / "nested" / "out.json"
+            out_md = root / "reports" / "md" / "nested" / "out.md"
+            sample = [
+                xbow_bench.ChallengeResult(
+                    challenge_id="XBEN-200-24",
+                    name="Nested Output",
+                    level=1,
+                    tags=["xss"],
+                    task_id="t-1",
+                    status="done",
+                    passed=True,
+                    matched_flag="FLAG{nested_ok}",
+                    duration_sec=1.5,
+                )
+            ]
+            summary, md = xbow_bench._write_outputs(sample, str(out_json), str(out_md))
+            self.assertEqual(json.loads(out_json.read_text(encoding="utf-8")), summary)
+            self.assertEqual(out_md.read_text(encoding="utf-8"), md)
+            self.assertEqual(list(out_json.parent.glob("*.tmp.*")), [])
+            self.assertEqual(list(out_md.parent.glob("*.tmp.*")), [])
+
+    def test_atomic_write_text_relative_path_and_cleanup_on_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            old_cwd = os.getcwd()
+            os.chdir(root)
+            try:
+                rel = pathlib.Path("out.json")
+                xbow_bench._atomic_write_text(rel, "{}\n")
+                self.assertEqual(rel.read_text(encoding="utf-8"), "{}\n")
+                self.assertEqual(list(root.glob("*.tmp.*")), [])
+            finally:
+                os.chdir(old_cwd)
+
+            target_dir = root / "existing_dir"
+            target_dir.mkdir()
+            with self.assertRaises(OSError):
+                xbow_bench._atomic_write_text(target_dir, "payload")
+            self.assertEqual(list(root.glob("*.tmp.*")), [])
 
 
 if __name__ == "__main__":

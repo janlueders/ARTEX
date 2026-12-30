@@ -770,7 +770,7 @@ export default function S3StoragePage() {
     <div className="flex flex-col gap-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex min-w-0 items-center gap-1 text-sm">
-          <CloudIcon className="mr-1 size-4 shrink-0 text-sky-500" />
+          <CloudIcon className="me-1 size-4 shrink-0 text-sky-500" />
           {crumbs.map((c, i) => (
             <React.Fragment key={c.path}>
               {i > 0 && <span className="text-muted-foreground">/</span>}
@@ -787,7 +787,7 @@ export default function S3StoragePage() {
             </React.Fragment>
           ))}
           {configured && config.crypt_enabled && (
-            <Badge variant="secondary" className="ml-2 gap-1 text-[10px]">
+            <Badge variant="secondary" className="ms-2 gap-1 text-[10px]">
               <LockIcon className="size-3 text-amber-500" />
               rclone crypt
             </Badge>
@@ -795,7 +795,7 @@ export default function S3StoragePage() {
           {configured && (config.tor_for_uploads || config.tor_for_downloads) && (
             <Badge
               variant="secondary"
-              className="ml-1 gap-1 font-mono text-[10px] text-violet-600 dark:text-violet-400"
+              className="ms-1 gap-1 font-mono text-[10px] text-violet-600 dark:text-violet-400"
             >
               Tor {config.tor_for_uploads && config.tor_for_downloads ? "↑↓" : config.tor_for_uploads ? "↑" : "↓"}
             </Badge>
@@ -951,7 +951,7 @@ export default function S3StoragePage() {
                   >
                     <div
                       className={cn(
-                        "absolute top-1.5 left-1.5 z-10 rounded bg-background/90 p-1 shadow-xs transition-opacity",
+                        "absolute top-1.5 start-1.5 z-10 rounded bg-background/90 p-1 shadow-xs transition-opacity",
                         isSelected ? "opacity-100" : "opacity-0 group-hover:opacity-100",
                       )}
                     >
@@ -961,7 +961,7 @@ export default function S3StoragePage() {
                         aria-label={entry.name}
                       />
                     </div>
-                    <div className="absolute top-1.5 right-1.5 z-10 flex items-center gap-0.5 rounded-md border bg-background/90 p-0.5 opacity-0 transition-opacity group-hover:opacity-100">
+                    <div className="absolute top-1.5 end-1.5 z-10 flex items-center gap-0.5 rounded-md border bg-background/90 p-0.5 opacity-0 transition-opacity group-hover:opacity-100">
                       {!entry.dir && (
                         <Button
                           type="button"
@@ -994,7 +994,7 @@ export default function S3StoragePage() {
                     <button
                       type="button"
                       onClick={() => (entry.dir ? navigateTo(entry.path) : openFile(entry))}
-                      className="flex flex-1 flex-col text-left"
+                      className="flex flex-1 flex-col text-start"
                     >
                       {entry.dir ? (
                         <div className="flex aspect-[4/3] w-full items-center justify-center bg-blue-500/5">
@@ -1048,7 +1048,7 @@ export default function S3StoragePage() {
                     activeField={sortPref.field}
                     direction={sortPref.direction}
                     align="right"
-                    className="w-28 text-right"
+                    className="w-28 text-end"
                     onSort={handleSort}
                   />
                   <SortableHead
@@ -1059,7 +1059,7 @@ export default function S3StoragePage() {
                     className="w-40"
                     onSort={handleSort}
                   />
-                  <TableHead className="w-24 text-right">{t("Actions")}</TableHead>
+                  <TableHead className="w-24 text-end">{t("Actions")}</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
@@ -1085,7 +1085,7 @@ export default function S3StoragePage() {
                         <button
                           type="button"
                           onClick={() => (e.dir ? navigateTo(e.path) : openFile(e))}
-                          className="flex items-center gap-2 text-left hover:underline"
+                          className="flex items-center gap-2 text-start hover:underline"
                         >
                           {e.dir ? (
                             <FolderIcon className="size-4 shrink-0 text-blue-500" />
@@ -1095,7 +1095,7 @@ export default function S3StoragePage() {
                           <span className="truncate font-mono text-sm">{e.name}</span>
                         </button>
                       </TableCell>
-                      <TableCell className="text-right font-mono text-muted-foreground text-xs">
+                      <TableCell className="text-end font-mono text-muted-foreground text-xs">
                         {e.dir ? "—" : formatBytes(e.size)}
                       </TableCell>
                       <TableCell className="text-muted-foreground text-xs">
@@ -1172,13 +1172,13 @@ export default function S3StoragePage() {
             type="button"
             aria-label={t("Resize panel")}
             onPointerDown={startResize}
-            className="group absolute inset-y-0 -left-1 z-20 hidden w-2.5 cursor-col-resize items-center justify-center sm:flex"
+            className="group absolute inset-y-0 -start-1 z-20 hidden w-2.5 cursor-col-resize items-center justify-center sm:flex"
           >
             <span className="h-12 w-1 rounded-full bg-border transition-colors group-hover:bg-primary/60" />
           </button>
           {openFileState && (
             <>
-              <SheetHeader className="border-b pr-20">
+              <SheetHeader className="border-b pe-20">
                 <div className="flex items-center justify-between gap-2">
                   <SheetTitle className="truncate font-mono text-sm">{openFileState.path}</SheetTitle>
                   <Button

@@ -97,7 +97,7 @@ func (s *Server) refreshBountyAutomationQueue(ctx context.Context, creds bounty.
 	}
 	client := bounty.NewClient()
 	enabled, limit := s.m.ConcurrencyLimit()
-	if enabled && (s.runningTaskCount("") >= limit || s.hasReadyQueuedTask("")) {
+	if enabled && (!s.bountySlotFree(limit)) {
 		return
 	}
 	active, err := s.m.PG().BountyTaskSlotCount(ctx)
@@ -155,7 +155,7 @@ func (s *Server) promoteBountyAutomation(parent context.Context) {
 		if candidate.Status != "ready" || ctx.Err() != nil {
 			continue
 		}
-		if enabled, limit := s.m.ConcurrencyLimit(); enabled && (s.runningTaskCount("") >= limit || s.hasReadyQueuedTask("")) {
+		if enabled, limit := s.m.ConcurrencyLimit(); enabled && (!s.bountySlotFree(limit)) {
 			return
 		}
 		active, err := s.m.PG().BountyTaskSlotCount(ctx)
@@ -250,7 +250,7 @@ func (s *Server) tryStartBountyAutomation(ctx context.Context, candidate db.Boun
 	defer s.concMu.Unlock()
 	var task *Task
 	err := s.m.PG().WithBountyAutomationAdmissionLock(ctx, func() error {
-		if enabled, limit := s.m.ConcurrencyLimit(); enabled && (s.runningTaskCount("") >= limit || s.hasReadyQueuedTask("")) {
+		if enabled, limit := s.m.ConcurrencyLimit(); enabled && (!s.bountySlotFree(limit)) {
 			return nil
 		}
 		active, err := s.m.PG().BountyTaskSlotCount(ctx)
@@ -279,10 +279,17 @@ func (s *Server) tryStartBountyAutomation(ctx context.Context, candidate db.Boun
 	if task == nil {
 		return false
 	}
-	go s.launchTask(task, task.Name+" "+task.Goal, false)
+	go s.launchTask(task, task.Name+" "+task.Goal, false, false)
 	return true
 }
 
 func parseBountyAutomationTaskID(taskID string) (int64, error) {
 	return strconv.ParseInt(taskID, 10, 64)
+}
+
+// bountySlotFree reports whether the global task limit leaves room for another
+// bounty task and no queued task is waiting for that room.
+func (s *Server) bountySlotFree(limit int) bool {
+	running, _ := s.runningTaskCounts("", true, false)
+	return running < limit && !s.hasReadyQueuedTaskFor("", false, false)
 }

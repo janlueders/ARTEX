@@ -1,6 +1,9 @@
 package server
 
 import (
+	"context"
+	"database/sql"
+	"errors"
 	"net"
 	"strings"
 
@@ -36,14 +39,48 @@ var defaultGlobalEgressAllow = []string{
 // operator value when one is set (one entry per line; an empty stored value means
 // "none"), otherwise the built-in defaults. Returned entries are normalized.
 func globalEgressAllowList(pg *db.DB) []string {
+	return globalEgressAllowListContext(context.Background(), pg)
+}
+
+// globalEgressAllowListContext is globalEgressAllowList honoring ctx. A failed
+// read grants nothing, so a stored "none" is never replaced by the defaults.
+func globalEgressAllowListContext(ctx context.Context, pg *db.DB) []string {
 	if pg == nil {
 		return nil
 	}
-	v, ok, _ := pg.GetSetting(settingGlobalEgressAllow)
-	if !ok {
+	var v string
+	err := pg.QueryRowContext(ctx, `SELECT value FROM settings WHERE key=$1`, settingGlobalEgressAllow).Scan(&v)
+	if errors.Is(err, sql.ErrNoRows) {
 		return append([]string(nil), defaultGlobalEgressAllow...)
 	}
+	if err != nil {
+		return nil
+	}
 	return parseEgressAllowList(v)
+}
+
+// taskOwnEgress drops the entries that only the global allowlist contributed, so
+// a caller can tell whether the task's own scope grants any egress.
+func taskOwnEgress(pg *db.DB, scopeDomains, scopeCIDRs []string) (domains, cidrs []string) {
+	globalDomains, globalCIDRs := splitEgressAllow(globalEgressAllowList(pg))
+	global := map[string]bool{}
+	for _, d := range globalDomains {
+		global[db.FormatScopeDomainWire(d, false, 0)] = true
+	}
+	for _, c := range globalCIDRs {
+		global[db.FormatScopeCIDRWire(c, 0)] = true
+	}
+	for _, d := range scopeDomains {
+		if !global[d] {
+			domains = append(domains, d)
+		}
+	}
+	for _, c := range scopeCIDRs {
+		if !global[c] {
+			cidrs = append(cidrs, c)
+		}
+	}
+	return domains, cidrs
 }
 
 // parseEgressAllowList splits a stored allowlist (newline / comma / whitespace

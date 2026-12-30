@@ -2,7 +2,6 @@
 
 import * as React from "react";
 
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   BotIcon,
   CheckIcon,
@@ -39,26 +38,20 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { t } from "@/i18n";
 import { api } from "@/lib/api";
+import { approvalArgumentsPreview, approvalCommand, approvalReason, approvalTitle } from "@/lib/approval-presentation";
 import { formatShortDateTime } from "@/lib/format";
-import { POLL, writeQueryData } from "@/lib/query/client";
-import { queryKeys } from "@/lib/query/keys";
+import { setVisibleInterval } from "@/lib/polling";
 import type {
   InterceptApprovalFilter,
   InterceptApprovalRow,
   InterceptAudit,
   InterceptDetail,
-  InterceptPending,
   InterceptReviewInput,
   InterceptRisk,
 } from "@/lib/types";
-import { cn } from "@/lib/utils";
+import { cn, copyText } from "@/lib/utils";
 
-import {
-  type ApprovalDecision,
-  approvalRecordsReducer,
-  type BatchFailure,
-  initialApprovalRecordsState,
-} from "./_state/approval-records.reducer";
+import { approvalRecordsReducer, initialApprovalRecordsState } from "./_state/approval-records.reducer";
 
 function source(row: InterceptApprovalRow) {
   if (row.decision_source) return row.decision_source;
@@ -174,7 +167,7 @@ function RiskBadge({ risk }: { risk?: InterceptRisk }) {
 }
 
 function MatchCell({ row, showReason = true }: { row: InterceptApprovalRow; showReason?: boolean }) {
-  const reason = row.reason?.replace(/^\[model\]\s*/, "");
+  const reason = approvalReason(row.reason).replace(/^\[model\]\s*/, "");
   return (
     <div className="flex min-w-0 flex-col gap-1">
       {source(row) === "model" ? (
@@ -196,12 +189,8 @@ function MatchCell({ row, showReason = true }: { row: InterceptApprovalRow; show
 
 function CodeBlock({ label, text, truncated = false }: { label: string; text: string; truncated?: boolean }) {
   async function copy() {
-    try {
-      await navigator.clipboard.writeText(text);
-      toast.success(t("Copied"));
-    } catch {
-      toast.error(t("Copy failed; select the content manually to copy"));
-    }
+    if (await copyText(text)) toast.success(t("Copied"));
+    else toast.error(t("Copy failed; select the content manually to copy"));
   }
   return (
     <section className="flex min-w-0 flex-col gap-2" aria-label={label}>
@@ -369,20 +358,97 @@ function ModelReviewContext({ input }: { input: InterceptReviewInput }) {
   );
 }
 
-type Decide = (id: number, decision: "allowed" | "denied") => Promise<void>;
+type Decide = (id: number, decision: "allowed" | "denied", allowEgress?: boolean) => Promise<void>;
 
-function DecisionActions({ row, busy, decide }: { row: InterceptApprovalRow; busy: boolean; decide: Decide }) {
-  if (row.status !== "pending") return null;
+export function egressGrantLines(targets: { host: string; resolved_ips?: string[] | null }[] | undefined): string[] {
+  if (!targets?.length) return [];
+  return targets.map((target) => {
+    const addresses = (target.resolved_ips ?? []).map((ip) => ip.trim()).filter(Boolean);
+    if (!addresses.length) return t("{host}: no address was shown", { host: target.host });
+    return t("{host}: {addresses}", { host: target.host, addresses: addresses.join(", ") });
+  });
+}
+
+export function EgressOptIn({
+  checked,
+  disabled,
+  onCheckedChange,
+  lines,
+}: {
+  checked: boolean;
+  disabled: boolean;
+  onCheckedChange: (value: boolean) => void;
+  lines: string[];
+}) {
+  const id = React.useId();
+  const noteID = React.useId();
   return (
-    <div className="flex flex-wrap gap-2">
-      <Button size="sm" disabled={busy} onClick={() => void decide(row.id, "allowed")}>
-        <CheckIcon data-icon="inline-start" />
-        {t("Allow")}
-      </Button>
-      <Button size="sm" variant="destructive" disabled={busy} onClick={() => void decide(row.id, "denied")}>
-        <XIcon data-icon="inline-start" />
-        {t("Deny")}
-      </Button>
+    <div className="flex flex-col gap-1 text-xs text-muted-foreground">
+      <div className="flex items-start gap-2">
+        <Checkbox
+          id={id}
+          aria-describedby={noteID}
+          checked={checked}
+          disabled={disabled}
+          onCheckedChange={(value) => onCheckedChange(value === true)}
+        />
+        <label htmlFor={id}>{t("Also allow this target for the task's egress")}</label>
+      </div>
+      {lines.map((line, index) => (
+        <p key={`${index}-${line}`} className="ps-6">
+          {line}
+        </p>
+      ))}
+      <p id={noteID} className="ps-6">
+        {t(
+          "Checking this writes the exact host and the addresses already shown. Those rows stay until you withdraw them. The proxy may later connect to a new address for that name. The grant is not limited to the pin's port, and an address looked up after you click is not included.",
+        )}
+      </p>
+    </div>
+  );
+}
+
+function DecisionActions({
+  row,
+  busy,
+  decide,
+  allowEgress: allowEgressProp,
+  onAllowEgressChange,
+  grantTargets,
+}: {
+  row: InterceptApprovalRow;
+  busy: boolean;
+  decide: Decide;
+  allowEgress?: boolean;
+  onAllowEgressChange?: (value: boolean) => void;
+  grantTargets?: { host: string; resolved_ips?: string[] | null }[];
+}) {
+  const [ownEgress, setOwnEgress] = React.useState(false);
+  const allowEgress = onAllowEgressChange ? allowEgressProp === true : ownEgress;
+  const setAllowEgress = onAllowEgressChange ?? setOwnEgress;
+  if (row.status !== "pending") return null;
+  const canGrantEgress = row.decision_source === "target" && Boolean(row.task_id);
+  const grantLines = egressGrantLines(grantTargets);
+  return (
+    <div className="flex flex-col gap-2">
+      <div className="flex flex-wrap gap-2">
+        <Button size="sm" disabled={busy} onClick={() => void decide(row.id, "allowed", allowEgress)}>
+          <CheckIcon data-icon="inline-start" />
+          {t("Allow")}
+        </Button>
+        <Button size="sm" variant="destructive" disabled={busy} onClick={() => void decide(row.id, "denied")}>
+          <XIcon data-icon="inline-start" />
+          {t("Deny")}
+        </Button>
+      </div>
+      {canGrantEgress ? (
+        <EgressOptIn
+          checked={allowEgress}
+          disabled={busy}
+          onCheckedChange={setAllowEgress}
+          lines={grantLines.length ? grantLines : row.reason ? [row.reason] : []}
+        />
+      ) : null}
     </div>
   );
 }
@@ -428,6 +494,8 @@ export function ApprovalDetail({
   readOnly = false,
   defaultExpanded = false,
   onResolved,
+  allowEgress,
+  onAllowEgressChange,
 }: {
   row: InterceptApprovalRow;
   busy: boolean;
@@ -436,6 +504,8 @@ export function ApprovalDetail({
   readOnly?: boolean;
   defaultExpanded?: boolean;
   onResolved?: (status: "allowed" | "denied" | "timeout") => void;
+  allowEgress?: boolean;
+  onAllowEgressChange?: (value: boolean) => void;
 }) {
   const [detail, setDetail] = React.useState<InterceptDetail | null>(null);
   const [error, setError] = React.useState("");
@@ -473,7 +543,7 @@ export function ApprovalDetail({
   if (row.status === "pending") execution = t("Not started");
   if (audit && audit.correlation !== "exact" && audit.effective_action === "allow")
     execution = t("No linked execution result");
-  const command = typeof row.tool_input?.command === "string" ? row.tool_input.command : undefined;
+  const command = approvalCommand(row, detail);
   let initialLabel = source(row) === "model" ? t("Model initial decision") : t("Rule initial decision");
   if (audit?.model_fallback) initialLabel = t("Model error fallback");
 
@@ -502,7 +572,7 @@ export function ApprovalDetail({
             {t("Execution result:")} <span className="text-foreground">{detail ? execution : t("Loading…")}</span>
           </p>
         </div>
-        <div className="flex min-w-0 flex-col gap-4 lg:border-l lg:pl-5">
+        <div className="flex min-w-0 flex-col gap-4 lg:border-s lg:ps-5">
           <h3 className="font-medium text-muted-foreground text-xs">
             {current.status === "pending" ? t("Review status") : t("Approval decision")}
           </h3>
@@ -511,7 +581,7 @@ export function ApprovalDetail({
             <MatchCell row={current} showReason={false} />
           </div>
           <p className="whitespace-pre-wrap break-words text-sm leading-7 [overflow-wrap:anywhere]">
-            {current.reason?.replace(/^\[model\]\s*/, "") || t("No approval reason recorded")}
+            {approvalReason(current.reason)?.replace(/^\[model\]\s*/, "") || t("No approval reason recorded")}
           </p>
           {audit?.decision_reason ? <p className="text-sm">{audit.decision_reason}</p> : null}
           {audit?.effective_action ? (
@@ -539,7 +609,7 @@ export function ApprovalDetail({
                     <span className="text-muted-foreground">{row.risk.score}/100</span>
                   </span>
                   {row.risk.reasons.length ? (
-                    <ul className="list-disc pl-4">
+                    <ul className="list-disc ps-4">
                       {row.risk.reasons.map((reason) => (
                         <li key={reason}>{reason}</li>
                       ))}
@@ -561,7 +631,18 @@ export function ApprovalDetail({
               </>
             ) : null}
           </dl>
-          {!readOnly ? <DecisionActions row={current} busy={busy} decide={decide} /> : null}
+          {!readOnly ? (
+            <DecisionActions
+              row={current}
+              busy={busy}
+              decide={decide}
+              allowEgress={allowEgress}
+              onAllowEgressChange={onAllowEgressChange}
+              grantTargets={
+                (audit as { targets?: { host: string; resolved_ips?: string[] | null }[] } | null | undefined)?.targets
+              }
+            />
+          ) : null}
           {!readOnly && current.status === "pending" && row.tool_name === "Bash" && detail?.always_allow_prefix ? (
             <AlwaysAllowAction id={row.id} prefix={detail.always_allow_prefix} />
           ) : null}
@@ -845,7 +926,10 @@ function ApprovalTable({
                 <TableCell className="hidden text-muted-foreground sm:table-cell">{row.id}</TableCell>
                 <TableCell>
                   <div className="flex min-w-0 flex-col items-start gap-1">
-                    <code className="block max-w-full truncate text-xs">{row.tool_name}</code>
+                    <span className="block max-w-full truncate text-xs" title={approvalTitle(row)}>
+                      {approvalTitle(row)}
+                    </span>
+                    <code className="block max-w-full truncate text-muted-foreground text-[11px]">{row.tool_name}</code>
                     <RiskBadge risk={row.risk} />
                   </div>
                 </TableCell>
@@ -863,7 +947,7 @@ function ApprovalTable({
                   <MatchCell row={row} />
                 </TableCell>
                 <TableCell className="hidden xl:table-cell">
-                  <code className="block truncate text-muted-foreground text-xs">{JSON.stringify(row.tool_input)}</code>
+                  <code className="block truncate text-muted-foreground text-xs">{approvalArgumentsPreview(row)}</code>
                 </TableCell>
                 <TableCell>
                   <StatusBadge status={row.status} />
@@ -897,14 +981,21 @@ function ApprovalTable({
 
 export function ApprovalRecords({ taskId }: { taskId?: string }) {
   const [state, dispatch] = React.useReducer(approvalRecordsReducer, initialApprovalRecordsState);
-  const { filter, pagination, revision, batch } = state;
+  const { filter, pagination, list, pendingRows, revision, batch } = state;
   const { page, size: pageSize } = pagination;
+  const { items: rows, total } = list;
+  // Skeleton until the first load for the current filter settles; spinner while a manual refresh runs.
+  const loading = !list.loaded;
+  const refreshing = list.loading;
+  const { history: error, pending: pendingError } = state.errors;
+  const deciding = state.requests.decide.pending;
   const selected = state.selection;
   const { decision: batchDecision, errors: batchErrors } = batch;
+  const request = React.useRef(0);
   const decisionLock = React.useRef(false);
   const filterID = React.useId();
+  const [allowEgress, setAllowEgress] = React.useState(false);
   const filtered = Boolean(filter.status || filter.decision_source || filter.decided_by);
-  const queryClient = useQueryClient();
 
   // A task can stay mounted while the user switches between task details.
   // Reset the cursor so the new scope always starts at its newest records.
@@ -913,78 +1004,81 @@ export function ApprovalRecords({ taskId }: { taskId?: string }) {
     dispatch({ type: "pagination/pageChanged", page: 1 });
   }, [taskId]);
 
-  const historyKey = taskId
-    ? queryKeys.interceptTaskPage(taskId, page, pageSize, filter)
-    : queryKeys.interceptHistoryPage(page, pageSize, filter);
-  const historyQuery = useQuery({
-    queryKey: historyKey,
-    queryFn: () =>
-      taskId ? api.interceptTaskPage(taskId, page, pageSize, filter) : api.interceptHistoryPage(page, pageSize, filter),
-    placeholderData: (previous, previousQuery) =>
-      previousQuery && JSON.stringify(previousQuery.queryKey.at(-1)) === JSON.stringify(filter) ? previous : undefined,
-    refetchInterval: 5000,
-    ...POLL,
-  });
-  // The approval queue is independent of the current history page and its
-  // filter. Older requests must remain actionable even when newer decisions
-  // fill the page or a filter would hide them.
-  const pendingQuery = useQuery({
-    queryKey: queryKeys.interceptPending(),
-    queryFn: api.interceptPending,
-    refetchInterval: 5000,
-    ...POLL,
-  });
-  const rows = historyQuery.data?.items ?? [];
-  const total = historyQuery.data?.total ?? 0;
-  const pendingRows = pendingQuery.data ?? [];
-  const error = historyQuery.error ? historyQuery.error.message || t("Failed to load") : "";
-  const pendingError = pendingQuery.error ? pendingQuery.error.message || t("Failed to load") : "";
-  const loading = historyQuery.isPending;
-
-  const reload = useMutation({
-    mutationFn: async () => {
-      await Promise.all([historyQuery.refetch(), pendingQuery.refetch()]);
-      dispatch({ type: "revisionBumped" });
+  const load = React.useCallback(
+    async (manual = false) => {
+      const id = ++request.current;
+      if (manual) dispatch({ type: "list/loadStarted" });
+      try {
+        // The approval queue is independent of the current history page and its
+        // filter. Older requests must remain actionable even when newer decisions
+        // fill the page or a filter would hide them.
+        const [history, pending] = await Promise.allSettled([
+          taskId
+            ? api.interceptTaskPage(taskId, page, pageSize, filter)
+            : api.interceptHistoryPage(page, pageSize, filter),
+          api.interceptPending(),
+        ]);
+        if (id !== request.current) return;
+        dispatch({
+          type: "loadSettled",
+          history:
+            history.status === "fulfilled"
+              ? { ok: true, value: history.value }
+              : { ok: false, error: (history.reason as Error).message || t("Failed to load") },
+          pending:
+            pending.status === "fulfilled"
+              ? { ok: true, value: pending.value }
+              : { ok: false, error: (pending.reason as Error).message || t("Failed to load") },
+          manual,
+        });
+      } catch (e) {
+        if (id === request.current)
+          dispatch({ type: "historyFailed", error: (e as Error).message || t("Failed to load") });
+      } finally {
+        if (id === request.current) dispatch({ type: "list/loadFinished" });
+      }
     },
-  });
-  const refreshing = reload.isPending;
+    [taskId, page, pageSize, filter],
+  );
+  const latestLoad = React.useRef(load);
+  latestLoad.current = load;
+
+  React.useEffect(() => {
+    void load();
+    const stopPolling = setVisibleInterval(() => void load(), 5000);
+    return () => {
+      request.current++;
+      stopPolling();
+    };
+  }, [load]);
 
   const changeFilter = (next: InterceptApprovalFilter) => {
+    // An in-flight response for the old filter must not repopulate the table.
+    request.current++;
     dispatch({ type: "filterChanged", filter: next });
   };
 
-  const decideMutation = useMutation({
-    mutationFn: ({ id, decision }: { id: number; decision: ApprovalDecision }) => api.interceptDecide(id, decision),
-    onSuccess: (_, { id, decision }) => {
-      // Optimistically mark the history row decided and drop it from the independent
-      // pending queue for instant feedback; the re-fetch below reconciles with server truth.
-      const at = new Date().toISOString();
-      void writeQueryData(queryClient, historyKey, (old: typeof historyQuery.data) =>
-        old
-          ? {
-              ...old,
-              items: old.items.map((row) =>
-                row.id === id ? { ...row, status: decision, decided_by: "human" as const, decided_at: at } : row,
-              ),
-            }
-          : old,
-      );
-      void writeQueryData(queryClient, queryKeys.interceptPending(), (old: InterceptPending[] | undefined) =>
-        old?.filter((row) => row.id !== id),
-      );
-      dispatch({ type: "revisionBumped" });
-      toast.success(decision === "allowed" ? t("Execution allowed") : t("Execution denied"));
-    },
-    onError: (e) => toast.error(e.message),
-    // Re-fetch counts and rows: a decided item may no longer match the filter.
-    onSettled: () => reload.mutateAsync(),
-  });
-
-  const decide: Decide = async (id, decision) => {
+  const decide: Decide = async (id, decision, allowEgress) => {
     if (decisionLock.current) return;
     decisionLock.current = true;
-    await decideMutation.mutateAsync({ id, decision }).catch(() => undefined);
-    decisionLock.current = false;
+    dispatch({ type: "request/started", key: "decide" });
+    try {
+      await api.interceptDecide(id, decision, allowEgress);
+      // Invalidate a list request started before this decision.
+      request.current++;
+      // Optimistically drop the decided item from the independent pending queue
+      // for instant feedback; the re-fetch below reconciles with server truth.
+      dispatch({ type: "decided", id, decision, at: new Date().toISOString() });
+      toast.success(decision === "allowed" ? t("Execution allowed") : t("Execution denied"));
+      // Re-fetch counts and rows: a decided item may no longer match the filter.
+      await latestLoad.current(true);
+    } catch (e) {
+      toast.error((e as Error).message);
+      await latestLoad.current(true);
+    } finally {
+      decisionLock.current = false;
+      dispatch({ type: "request/finished", key: "decide" });
+    }
   };
 
   const historyById = new Map(rows.map((row) => [row.id, row]));
@@ -1018,24 +1112,32 @@ export function ApprovalRecords({ taskId }: { taskId?: string }) {
   // error, 400), sending stops: its ids and the later ones stay selected with
   // the error, and chunks already decided stay decided. A failed id stays
   // pending and selected, with its error listed.
-  const batchMutation = useMutation({
-    mutationFn: async ({ ids, decision }: { ids: number[]; decision: ApprovalDecision }) => {
-      let decided = 0;
-      const failed: BatchFailure[] = [];
+  const batchDecide = async (decision: "allowed" | "denied") => {
+    const ids = selectedRows.map((row) => row.id);
+    if (!ids.length || decisionLock.current) return;
+    decisionLock.current = true;
+    dispatch({ type: "request/started", key: "decide" });
+    let decided = 0;
+    const failed: { id: number; error: string }[] = [];
+    try {
       for (let start = 0; start < ids.length; start += batchDecideMax) {
         try {
-          const res = await api.interceptBatchDecide(ids.slice(start, start + batchDecideMax), decision);
+          const res = await api.interceptBatchDecide(
+            ids.slice(start, start + batchDecideMax),
+            decision,
+            decision === "allowed" && allowEgress,
+          );
           decided += res.decided;
-          for (const r of res.results) if (!r.ok) failed.push({ id: r.id, error: r.error || t("Not decided") });
+          for (const r of res.results) {
+            if (!r.ok) failed.push({ id: r.id, error: r.error || t("Not decided") });
+          }
         } catch (e) {
           const error = t("Not sent: {error}", { error: (e as Error).message || t("request failed") });
           for (const id of ids.slice(start)) failed.push({ id, error });
           break;
         }
       }
-      return { decided, failed };
-    },
-    onSuccess: ({ decided, failed }, { decision }) => {
+      request.current++;
       dispatch({ type: "batchDecided", failed });
       if (failed.length)
         toast.error(
@@ -1053,20 +1155,13 @@ export function ApprovalRecords({ taskId }: { taskId?: string }) {
         toast.success(
           decision === "allowed" ? t("{count} allowed", { count: decided }) : t("{count} denied", { count: decided }),
         );
-    },
-    onSettled: () => {
+    } finally {
       decisionLock.current = false;
+      dispatch({ type: "request/finished", key: "decide" });
       dispatch({ type: "batchChanged", patch: { decision: null } });
-      void reload.mutateAsync();
-    },
-  });
-  const deciding = decideMutation.isPending || batchMutation.isPending;
-
-  const batchDecide = (decision: ApprovalDecision) => {
-    const ids = selectedRows.map((row) => row.id);
-    if (!ids.length || decisionLock.current) return;
-    decisionLock.current = true;
-    batchMutation.mutate({ ids, decision });
+      setAllowEgress(false);
+      await latestLoad.current(true);
+    }
   };
   const title = taskId ? t("Interception approval") : t("Approval records");
   return (
@@ -1077,7 +1172,7 @@ export function ApprovalRecords({ taskId }: { taskId?: string }) {
           <h1 className="font-semibold text-xl">{title}</h1>
           {pending.length ? <Badge variant="secondary">{t("{count} pending", { count: pending.length })}</Badge> : null}
         </div>
-        <Button variant="outline" size="sm" onClick={() => reload.mutate()} disabled={loading || refreshing}>
+        <Button variant="outline" size="sm" onClick={() => void load(true)} disabled={loading || refreshing}>
           <RefreshCwIcon data-icon="inline-start" className={cn(refreshing && "animate-spin")} />
           {t("Refresh")}
         </Button>
@@ -1187,7 +1282,7 @@ export function ApprovalRecords({ taskId }: { taskId?: string }) {
         <Alert variant="destructive">
           <AlertDescription>
             <p>{t("{count} selected request(s) were not decided and stay pending:", { count: batchErrors.length })}</p>
-            <ul className="list-disc pl-4">
+            <ul className="list-disc ps-4">
               {batchErrors.map((f) => (
                 <li key={f.id}>
                   #{f.id}: {f.error}
@@ -1239,7 +1334,10 @@ export function ApprovalRecords({ taskId }: { taskId?: string }) {
       <AlertDialog
         open={batchDecision != null}
         onOpenChange={(open) => {
-          if (!open && !deciding) dispatch({ type: "batchChanged", patch: { decision: null } });
+          if (!open && !deciding) {
+            dispatch({ type: "batchChanged", patch: { decision: null } });
+            setAllowEgress(false);
+          }
         }}
       >
         <AlertDialogContent>
@@ -1256,6 +1354,17 @@ export function ApprovalRecords({ taskId }: { taskId?: string }) {
               {t("Each request is decided on its own; one that cannot be decided stays pending and is listed.")}
             </AlertDialogDescription>
           </AlertDialogHeader>
+          {batchDecision === "allowed" &&
+          selectedRows.some((row) => row.decision_source === "target" && row.task_id) ? (
+            <EgressOptIn
+              checked={allowEgress}
+              disabled={deciding}
+              onCheckedChange={setAllowEgress}
+              lines={selectedRows
+                .filter((row) => row.decision_source === "target" && row.task_id && row.reason)
+                .map((row) => row.reason)}
+            />
+          ) : null}
           <AlertDialogFooter>
             <AlertDialogCancel disabled={deciding}>{t("Cancel")}</AlertDialogCancel>
             <AlertDialogAction
@@ -1263,7 +1372,7 @@ export function ApprovalRecords({ taskId }: { taskId?: string }) {
               disabled={deciding || !selectedRows.length}
               onClick={(event) => {
                 event.preventDefault();
-                if (batchDecision) batchDecide(batchDecision);
+                if (batchDecision) void batchDecide(batchDecision);
               }}
             >
               {batchDecision === "denied" ? t("Deny selected") : t("Approve selected")}

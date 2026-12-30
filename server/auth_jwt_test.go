@@ -32,6 +32,7 @@ func signTestJWT(t *testing.T, method jwt.SigningMethod, key any, c sessionClaim
 
 // New tokens carry iss, aud and jti and are accepted; none is issued without a jti or a subject.
 func TestSignJWTSetsIssuerAndAudience(t *testing.T) {
+	t.Parallel()
 	key := []byte("0123456789abcdef0123456789abcdef")
 	tok, err := signSessionJWT(key, 3, "sid-1", "ARTEX", time.Now().Add(time.Hour))
 	if err != nil {
@@ -50,12 +51,13 @@ func TestSignJWTSetsIssuerAndAudience(t *testing.T) {
 	if _, err := signSessionJWT(key, 3, "sid-1", "", time.Now().Add(time.Hour)); err == nil {
 		t.Error("a token without a subject was issued")
 	}
-	if !verifyJWT(tok, key, 3) || jwtSubject(tok, key) != "ARTEX" {
-		t.Error("new token not accepted by verifyJWT or jwtSubject")
+	if !verifyJWT(tok, key, 3) {
+		t.Error("new token not accepted by verifyJWT")
 	}
 }
 
 func TestVerifyJWTClaimsAndAlgorithm(t *testing.T) {
+	t.Parallel()
 	key := []byte("0123456789abcdef0123456789abcdef")
 	aud := []string{jwtAudience}
 	for _, tc := range []struct {
@@ -79,14 +81,12 @@ func TestVerifyJWTClaimsAndAlgorithm(t *testing.T) {
 		if got := verifyJWT(tc.tok, key, 0); got != tc.accept {
 			t.Errorf("%s: verifyJWT=%v, want %v", tc.name, got, tc.accept)
 		}
-		if got := jwtSubject(tc.tok, key) == "ARTEX"; got != tc.accept {
-			t.Errorf("%s: jwtSubject accepted=%v, want %v", tc.name, got, tc.accept)
-		}
 	}
 }
 
 // The password version check still applies to legacy tokens.
 func TestVerifyJWTLegacyTokenPasswordVersion(t *testing.T) {
+	t.Parallel()
 	key := []byte("0123456789abcdef0123456789abcdef")
 	tok := signTestJWT(t, jwt.SigningMethodHS256, key, testJWTClaims("", nil, 2))
 	if !verifyJWT(tok, key, 2) {

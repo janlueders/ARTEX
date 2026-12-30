@@ -23,6 +23,7 @@ func (g *gateFixture) ctx() context.Context {
 // rendered target is not even parsed: nothing is read, resolved or logged, and
 // a URL the gate could not read passes too, as it did before the gate.
 func TestRenderedGateOffTouchesNothing(t *testing.T) {
+	t.Parallel()
 	g := newGate(t)
 	g.res.set("app.example.com", "203.0.113.7")
 	for name, ctx := range map[string]context.Context{
@@ -48,6 +49,7 @@ func TestRenderedGateOffTouchesNothing(t *testing.T) {
 // The target of a rendered URL is read as net/http dials it: the host of the
 // parsed URL, the explicit port, else the default of the scheme.
 func TestRenderedURLTarget(t *testing.T) {
+	t.Parallel()
 	for _, c := range []struct {
 		raw  string
 		want Target
@@ -173,6 +175,7 @@ func TestBountyShellAllowsLocalInspectionOnly(t *testing.T) {
 // A rendered URL whose target cannot be read is blocked: no lookup, no
 // request, one decided row that records the URL.
 func TestRenderedURLWithoutTargetFailsClosed(t *testing.T) {
+	t.Parallel()
 	g := newGate(t)
 	for n, raw := range []string{"http://a b/", "http:///path", "app.example.com/path", "http://app.example.com:99999/"} {
 		res := GateRenderedURL(g.ctx(), "probe_http", raw)
@@ -197,6 +200,7 @@ func TestRenderedURLWithoutTargetFailsClosed(t *testing.T) {
 // A gated scope without the interceptor that owns the gate cannot decide: the
 // call is blocked, never let through.
 func TestRenderedGateWithoutInterceptorFailsClosed(t *testing.T) {
+	t.Parallel()
 	ctx := WithTargetScope(context.Background(), TargetScope{TaskID: "7", Enabled: func() bool { return true }})
 	for name, res := range map[string]TargetResult{
 		"url":            GateRenderedURL(ctx, "probe", appURL),
@@ -217,6 +221,7 @@ func TestRenderedGateWithoutInterceptorFailsClosed(t *testing.T) {
 // block rules, resolution, pins. A pinned target passes, a blocked one is
 // blocked without a request.
 func TestRenderedTargetUsesTheGateDecision(t *testing.T) {
+	t.Parallel()
 	g := newGate(t)
 	g.res.set("app.example.com", "203.0.113.7")
 	g.store.approve(TargetRequest{Host: "app.example.com", Port: 443, ResolvedIPs: []string{"203.0.113.7"}})
@@ -256,6 +261,7 @@ func TestRenderedTargetUsesTheGateDecision(t *testing.T) {
 // The shell quoting of a parameter inside a host name hides the name from the
 // command-string rules; the reading without the quoting is read as well.
 func TestRenderedCommandReadsTheUnquotedRendering(t *testing.T) {
+	t.Parallel()
 	g := newGate(t)
 	g.store.rules = []db.AssetInterceptRule{{Enabled: true, Kind: "exact_domain", Pattern: "api.example.com"}}
 	quoted := "curl http://'api'.example.com:8080/"

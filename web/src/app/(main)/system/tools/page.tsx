@@ -6,6 +6,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { PlayIcon, PlusIcon, RotateCcwIcon, SaveIcon, SearchIcon, Trash2Icon } from "lucide-react";
 import { toast } from "sonner";
 
+import { ReadErrorNotice } from "@/components/read-error-notice";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -21,15 +22,15 @@ import { Textarea } from "@/components/ui/textarea";
 import { useQueryState } from "@/hooks/use-query-state";
 import { t } from "@/i18n";
 import { api } from "@/lib/api";
-import { isFreshRead, refreshQueries } from "@/lib/query/client";
+import { refreshQueries } from "@/lib/query/client";
 import { queryKeys } from "@/lib/query/keys";
+import { useReadState } from "@/lib/query/use-fresh-read";
 import type { Agent, Tool } from "@/lib/types";
 
 import {
   type CustomToolForm,
   type CustomToolKind,
   customToolDialogReducer,
-  type ExecState,
   initialCustomToolDialogState,
 } from "./_state/custom-tool-dialog.reducer";
 import { createToolEditorState, type ParamRow, toolEditorReducer } from "./_state/tool-editor.reducer";
@@ -131,12 +132,16 @@ function ToolEditor({
   tool,
   agents,
   captureOn,
+  ready,
+  readErrors,
   onSaved,
   onClose,
 }: {
   tool: Tool;
   agents: Agent[];
   captureOn: boolean;
+  ready: boolean;
+  readErrors: React.ReactNode;
   onSaved: () => void;
   onClose: () => void;
 }) {
@@ -146,6 +151,9 @@ function ToolEditor({
     createToolEditorState(initial, toRows(initial.schema)),
   );
   const { description, bound, enabled, rows } = state.form;
+  React.useEffect(() => {
+    dispatch({ type: "toolLoaded", tool, rows: toRows(tool.schema) });
+  }, [tool]);
 
   const save = useMutation({
     mutationFn: () =>
@@ -176,6 +184,7 @@ function ToolEditor({
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto px-4">
+        {readErrors}
         {trafficGated && (
           <div className="border-amber-500/40 bg-amber-500/10 text-muted-foreground rounded-md border px-3 py-2 text-xs">
             {(() => {
@@ -247,7 +256,7 @@ function ToolEditor({
             <div
               key={(r.parentKey ?? "") + "." + r.name}
               className={
-                r.parentKey ? "border-l-2 border-muted ml-3 pl-3 grid gap-2 py-2" : "grid gap-2 rounded-md border p-3"
+                r.parentKey ? "border-s-2 border-muted ms-3 ps-3 grid gap-2 py-2" : "grid gap-2 rounded-md border p-3"
               }
             >
               <div className="flex flex-wrap items-center gap-2">
@@ -290,7 +299,7 @@ function ToolEditor({
 
       <Separator className="mt-4" />
       <div className="flex flex-wrap gap-2 p-4">
-        <Button size="sm" onClick={() => save.mutate()} disabled={save.isPending}>
+        <Button size="sm" onClick={() => ready && save.mutate()} disabled={save.isPending || !ready}>
           <SaveIcon /> {t("Save")}
         </Button>
         <Button size="sm" variant="outline" onClick={reset}>
@@ -307,7 +316,7 @@ function ToolGridCard({ tool, onClick }: { tool: Tool; onClick: () => void }) {
     <button
       type="button"
       onClick={onClick}
-      className="hover:border-primary/50 hover:bg-muted/40 focus-visible:ring-ring flex flex-col gap-2 rounded-lg border p-4 text-left transition-colors focus-visible:ring-2 focus-visible:outline-none"
+      className="hover:border-primary/50 hover:bg-muted/40 focus-visible:ring-ring flex flex-col gap-2 rounded-lg border p-4 text-start transition-colors focus-visible:ring-2 focus-visible:outline-none"
     >
       <div className="flex flex-wrap items-center gap-2">
         <span className="font-mono text-sm font-medium">{tool.key}</span>
@@ -332,7 +341,7 @@ function ToolGridCard({ tool, onClick }: { tool: Tool; onClick: () => void }) {
         )}
         <Badge
           variant="secondary"
-          className="ml-auto px-1.5 py-0 text-[10px] tabular-nums"
+          className="ms-auto px-1.5 py-0 text-[10px] tabular-nums"
           title={t("{count} calls in total", { count: tool.calls ?? 0 })}
         >
           {t("{count} calls", { count: tool.calls ?? 0 })}
@@ -362,11 +371,19 @@ export default function ToolsPage() {
   const queryClient = useQueryClient();
   const toolsQuery = useQuery({ queryKey: queryKeys.tools(), queryFn: api.tools });
   const tools = toolsQuery.data ?? [];
-  const toolsFresh = isFreshRead(toolsQuery);
-  const agents = useQuery({ queryKey: queryKeys.agents(), queryFn: api.agents }).data ?? [];
-  const captureOn =
-    useQuery({ queryKey: queryKeys.settings(), queryFn: api.settings, select: (s) => !!s.traffic_capture }).data ??
-    false;
+  const toolsRead = useReadState(queryKeys.tools(), { silent: true });
+  const toolsFresh = toolsRead.fresh;
+  const agentsQuery = useQuery({ queryKey: queryKeys.agents(), queryFn: api.agents });
+  const agents = agentsQuery.data ?? [];
+  const captureQuery = useQuery({
+    queryKey: queryKeys.settings(),
+    queryFn: api.settings,
+    select: (s) => !!s.traffic_capture,
+  });
+  const captureOn = captureQuery.data ?? false;
+  const editorReadErrors = [toolsQuery, agentsQuery, captureQuery].map(
+    (q, i) => q.isError && <ReadErrorNotice key={i} error={q.error} onRetry={() => void q.refetch()} />,
+  );
   const reload = () => void refreshQueries(queryClient, { queryKey: queryKeys.tools() });
 
   const selected = tools.find((t) => t.key === selectedKey) ?? null;
@@ -386,6 +403,13 @@ export default function ToolsPage() {
   const customTools = tools.filter((t) => !t.system && matchTool(t));
   const allSystemCount = tools.filter((t) => t.system).length;
   const allCustomCount = tools.filter((t) => !t.system).length;
+  const toolsPending =
+    toolsQuery.data === undefined &&
+    (toolsQuery.isError ? (
+      <React.Fragment />
+    ) : (
+      <p className="text-muted-foreground py-6 text-center text-sm">{t("Loading…")}</p>
+    ));
 
   return (
     <div className="flex flex-1 flex-col gap-4 md:gap-6">
@@ -397,15 +421,17 @@ export default function ToolsPage() {
           </p>
         </div>
         <div className="relative w-64">
-          <SearchIcon className="text-muted-foreground absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2" />
+          <SearchIcon className="text-muted-foreground absolute start-2.5 top-1/2 size-3.5 -translate-y-1/2" />
           <Input
-            className="h-8 pl-8 text-sm"
+            className="h-8 ps-8 text-sm"
             placeholder={t("Search tool name, description, agent…")}
             value={query}
             onChange={(e) => dispatch({ type: "queryChanged", query: e.target.value })}
           />
         </div>
       </div>
+
+      {toolsQuery.isError && <ReadErrorNotice error={toolsQuery.error} onRetry={() => void toolsQuery.refetch()} />}
 
       <Tabs value={tab} onValueChange={setTab}>
         <TabsList>
@@ -418,34 +444,36 @@ export default function ToolsPage() {
             <CardHeader>
               <CardTitle>{t("System tools")}</CardTitle>
               <CardDescription>
-                {query.trim()
-                  ? t(
-                      "{count} / {total} matching; click a card to edit the description, parameter defaults and agent bindings",
-                      { count: systemTools.length, total: allSystemCount },
-                    )
-                  : t("{total} total; click a card to edit the description, parameter defaults and agent bindings", {
-                      total: allSystemCount,
-                    })}
+                {toolsQuery.data !== undefined &&
+                  (query.trim()
+                    ? t(
+                        "{count} / {total} matching; click a card to edit the description, parameter defaults and agent bindings",
+                        { count: systemTools.length, total: allSystemCount },
+                      )
+                    : t("{total} total; click a card to edit the description, parameter defaults and agent bindings", {
+                        total: allSystemCount,
+                      }))}
               </CardDescription>
             </CardHeader>
             <CardContent>
-              {systemTools.length === 0 ? (
-                <p className="text-muted-foreground py-6 text-center text-sm">
-                  {query.trim()
-                    ? t("No matching system tools")
-                    : t("(no system tools yet, waiting for the backend seed)")}
-                </p>
-              ) : (
-                <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
-                  {systemTools.map((t) => (
-                    <ToolGridCard
-                      key={t.key}
-                      tool={t}
-                      onClick={() => toolsFresh && dispatch({ type: "toolOpened", tool: t })}
-                    />
-                  ))}
-                </div>
-              )}
+              {toolsPending ||
+                (systemTools.length === 0 ? (
+                  <p className="text-muted-foreground py-6 text-center text-sm">
+                    {query.trim()
+                      ? t("No matching system tools")
+                      : t("(no system tools yet, waiting for the backend seed)")}
+                  </p>
+                ) : (
+                  <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                    {systemTools.map((t) => (
+                      <ToolGridCard
+                        key={t.key}
+                        tool={t}
+                        onClick={() => toolsFresh && dispatch({ type: "toolOpened", tool: t })}
+                      />
+                    ))}
+                  </div>
+                ))}
             </CardContent>
           </Card>
         </TabsContent>
@@ -457,15 +485,16 @@ export default function ToolsPage() {
                 <div>
                   <CardTitle>{t("Custom tools")}</CardTitle>
                   <CardDescription>
-                    {query.trim()
-                      ? t("shell/command/script/http, {count} / {total} matching; click a card to edit", {
-                          count: customTools.length,
-                          total: allCustomCount,
-                        })
-                      : t(
-                          "shell (bash declaration) / command (command template) / script (Python) / http (API), {total} total; click a card to edit",
-                          { total: allCustomCount },
-                        )}
+                    {toolsQuery.data !== undefined &&
+                      (query.trim()
+                        ? t("shell/command/script/http, {count} / {total} matching; click a card to edit", {
+                            count: customTools.length,
+                            total: allCustomCount,
+                          })
+                        : t(
+                            "shell (bash declaration) / command (command template) / script (Python) / http (API), {total} total; click a card to edit",
+                            { total: allCustomCount },
+                          ))}
                   </CardDescription>
                 </div>
                 <Button size="sm" onClick={() => dispatch({ type: "customToolCreateStarted" })}>
@@ -474,23 +503,24 @@ export default function ToolsPage() {
               </div>
             </CardHeader>
             <CardContent>
-              {customTools.length === 0 ? (
-                <p className="text-muted-foreground py-6 text-center text-sm">
-                  {query.trim()
-                    ? t("No matching custom tools")
-                    : t("(no custom tools yet; click 'Create custom tool' in the top right)")}
-                </p>
-              ) : (
-                <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
-                  {customTools.map((t) => (
-                    <ToolGridCard
-                      key={t.key}
-                      tool={t}
-                      onClick={() => toolsFresh && dispatch({ type: "toolOpened", tool: t })}
-                    />
-                  ))}
-                </div>
-              )}
+              {toolsPending ||
+                (customTools.length === 0 ? (
+                  <p className="text-muted-foreground py-6 text-center text-sm">
+                    {query.trim()
+                      ? t("No matching custom tools")
+                      : t("(no custom tools yet; click 'Create custom tool' in the top right)")}
+                  </p>
+                ) : (
+                  <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                    {customTools.map((t) => (
+                      <ToolGridCard
+                        key={t.key}
+                        tool={t}
+                        onClick={() => toolsFresh && dispatch({ type: "toolOpened", tool: t })}
+                      />
+                    ))}
+                  </div>
+                ))}
             </CardContent>
           </Card>
         </TabsContent>
@@ -509,6 +539,8 @@ export default function ToolsPage() {
                 tool={selected}
                 agents={agents}
                 captureOn={captureOn}
+                ready={toolsFresh}
+                readErrors={editorReadErrors}
                 onSaved={reload}
                 onClose={() => dispatch({ type: "toolEditorClosed" })}
               />
@@ -519,7 +551,11 @@ export default function ToolsPage() {
 
       <CustomToolDialog
         edit={customEdit}
+        latest={tools.find((x) => customEdit !== "new" && x.key === customEdit?.key)}
         agents={agents}
+        ready={toolsFresh}
+        readErrors={editorReadErrors}
+        canDelete={toolsRead.seen}
         onClose={() => dispatch({ type: "customEditorClosed" })}
         onSaved={() => {
           dispatch({ type: "customEditorClosed" });
@@ -534,12 +570,20 @@ export default function ToolsPage() {
 
 function CustomToolDialog({
   edit,
+  latest,
   agents,
+  ready,
+  readErrors,
+  canDelete,
   onClose,
   onSaved,
 }: {
   edit: Tool | "new" | null;
+  latest: Tool | undefined;
   agents: Agent[];
+  ready: boolean;
+  readErrors: React.ReactNode;
+  canDelete: boolean;
   onClose: () => void;
   onSaved: () => void;
 }) {
@@ -549,8 +593,6 @@ function CustomToolDialog({
   const { key, description, kind, ex, schemaText, bound, deferred, enabled } = state.form;
   const draft = React.useRef<CustomToolForm | null>(null);
   const { paramsText, result: testResult } = state.test;
-  const setField = (patch: Partial<Omit<CustomToolForm, "ex">>) => dispatch({ type: "formFieldChanged", patch });
-  const setExField = (patch: Partial<ExecState>) => dispatch({ type: "execFieldChanged", patch });
 
   // (re)load form state when opening.
   React.useEffect(() => {
@@ -562,6 +604,9 @@ function CustomToolDialog({
       dispatch({ type: "execFieldChanged", patch: ex });
     }
   }, [edit]);
+  React.useEffect(() => {
+    if (latest) dispatch({ type: "toolRefreshed", tool: latest });
+  }, [latest]);
 
   function buildExec(): Record<string, unknown> {
     if (kind === "shell") return {};
@@ -598,9 +643,14 @@ function CustomToolDialog({
       onSaved();
     },
     onError: (e) => toast.error(t("Save failed: {error}", { error: e.message })),
+    gcTime: 0,
+    onSettled: () => {
+      saveMutation.reset();
+    },
   });
 
   function save() {
+    if (!isNew && !ready) return;
     if (isNew && !/^[a-z][a-z0-9_]*$/.test(key.trim())) {
       toast.error(t("key must start with a lowercase letter and contain only lowercase letters/digits/underscores"));
       return;
@@ -641,7 +691,7 @@ function CustomToolDialog({
     saveMutation.mutate({ isNew, key: isNew ? key.trim() : tool!.key, payload });
   }
   async function del() {
-    if (!tool) return;
+    if (!tool || !canDelete) return;
     try {
       await api.deleteCustomTool(tool.key);
       toast.success(t("Deleted"));
@@ -654,6 +704,10 @@ function CustomToolDialog({
     mutationFn: api.testCustomTool,
     onSuccess: (r) => dispatch({ type: "testChanged", patch: { result: r } }),
     onError: (e) => dispatch({ type: "testChanged", patch: { result: { output: e.message, is_error: true } } }),
+    gcTime: 0,
+    onSettled: () => {
+      testMutation.reset();
+    },
   });
   // runTest dry-runs the CURRENT form (unsaved) with the sample params, so a
   // template/script/request can be debugged before saving.
@@ -703,6 +757,7 @@ function CustomToolDialog({
         </SheetHeader>
 
         <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto px-4 pb-4">
+          {readErrors}
           <div className="grid gap-1.5">
             <Label className="text-xs">{t("Key")}</Label>
             <Input
@@ -710,17 +765,24 @@ function CustomToolDialog({
               placeholder={t("e.g. nmap_scan")}
               value={key}
               disabled={!isNew}
-              onChange={(e) => setField({ key: e.target.value })}
+              onChange={(e) => dispatch({ type: "formFieldChanged", patch: { key: e.target.value } })}
             />
           </div>
           <div className="grid gap-1.5">
             <Label className="text-xs">{t("Description (sent to the model)")}</Label>
-            <Textarea rows={2} value={description} onChange={(e) => setField({ description: e.target.value })} />
+            <Textarea
+              rows={2}
+              value={description}
+              onChange={(e) => dispatch({ type: "formFieldChanged", patch: { description: e.target.value } })}
+            />
           </div>
 
           <div className="grid gap-1.5">
             <Label className="text-xs">{t("Type")}</Label>
-            <Select value={kind} onValueChange={(v) => setField({ kind: v as CustomToolKind })}>
+            <Select
+              value={kind}
+              onValueChange={(v) => dispatch({ type: "formFieldChanged", patch: { kind: v as CustomToolKind } })}
+            >
               <SelectTrigger className="w-56">
                 <SelectValue />
               </SelectTrigger>
@@ -749,7 +811,7 @@ function CustomToolDialog({
                 className="font-mono text-xs"
                 rows={2}
                 value={ex.command}
-                onChange={(e) => setExField({ command: e.target.value })}
+                onChange={(e) => dispatch({ type: "execFieldChanged", patch: { command: e.target.value } })}
               />
             </div>
           )}
@@ -763,7 +825,7 @@ function CustomToolDialog({
                 rows={10}
                 value={ex.code}
                 placeholder={"import json,sys\nargs=json.load(sys.stdin)\nprint(...)"}
-                onChange={(e) => setExField({ code: e.target.value })}
+                onChange={(e) => dispatch({ type: "execFieldChanged", patch: { code: e.target.value } })}
               />
             </div>
           )}
@@ -772,14 +834,18 @@ function CustomToolDialog({
               <div className="flex gap-2">
                 <div className="grid gap-1.5">
                   <Label className="text-xs">{t("Method")}</Label>
-                  <Input className="w-24" value={ex.method} onChange={(e) => setExField({ method: e.target.value })} />
+                  <Input
+                    className="w-24"
+                    value={ex.method}
+                    onChange={(e) => dispatch({ type: "execFieldChanged", patch: { method: e.target.value } })}
+                  />
                 </div>
                 <div className="grid flex-1 gap-1.5">
                   <Label className="text-xs">{t("URL (may contain {param})")}</Label>
                   <Input
                     className="font-mono text-xs"
                     value={ex.url}
-                    onChange={(e) => setExField({ url: e.target.value })}
+                    onChange={(e) => dispatch({ type: "execFieldChanged", patch: { url: e.target.value } })}
                   />
                 </div>
               </div>
@@ -790,7 +856,7 @@ function CustomToolDialog({
                   rows={2}
                   value={ex.headers}
                   placeholder={'{"Authorization": "Bearer {token}"}'}
-                  onChange={(e) => setExField({ headers: e.target.value })}
+                  onChange={(e) => dispatch({ type: "execFieldChanged", patch: { headers: e.target.value } })}
                 />
               </div>
               <div className="grid gap-1.5">
@@ -799,7 +865,7 @@ function CustomToolDialog({
                   className="font-mono text-xs"
                   rows={2}
                   value={ex.body}
-                  onChange={(e) => setExField({ body: e.target.value })}
+                  onChange={(e) => dispatch({ type: "execFieldChanged", patch: { body: e.target.value } })}
                 />
               </div>
               <div className="flex items-center gap-4">
@@ -808,14 +874,14 @@ function CustomToolDialog({
                   <Input
                     className="font-mono text-xs w-56"
                     value={ex.proxy}
-                    onChange={(e) => setExField({ proxy: e.target.value })}
+                    onChange={(e) => dispatch({ type: "execFieldChanged", patch: { proxy: e.target.value } })}
                   />
                 </div>
                 <div className="mt-4 flex items-center gap-2 text-sm">
                   <Checkbox
                     aria-label={t("Use recording proxy")}
                     checked={ex.use_recording_proxy}
-                    onCheckedChange={(v) => setExField({ use_recording_proxy: !!v })}
+                    onCheckedChange={(v) => dispatch({ type: "execFieldChanged", patch: { use_recording_proxy: !!v } })}
                   />
                   {t("Use recording proxy")}
                 </div>
@@ -831,7 +897,7 @@ function CustomToolDialog({
                   type="number"
                   className="w-32"
                   value={ex.timeout_ms}
-                  onChange={(e) => setExField({ timeout_ms: e.target.value })}
+                  onChange={(e) => dispatch({ type: "execFieldChanged", patch: { timeout_ms: e.target.value } })}
                 />
               </div>
             </div>
@@ -849,7 +915,7 @@ function CustomToolDialog({
                 rows={4}
                 value={schemaText}
                 placeholder={'{"type":"object","properties":{"target":{"type":"string"}},"required":["target"]}'}
-                onChange={(e) => setField({ schemaText: e.target.value })}
+                onChange={(e) => dispatch({ type: "formFieldChanged", patch: { schemaText: e.target.value } })}
               />
             </div>
           )}
@@ -873,7 +939,11 @@ function CustomToolDialog({
 
           <div className="flex items-center gap-6">
             <div className="flex items-center gap-2 text-sm">
-              <Switch aria-label={t("Enable")} checked={enabled} onCheckedChange={(v) => setField({ enabled: v })} />
+              <Switch
+                aria-label={t("Enable")}
+                checked={enabled}
+                onCheckedChange={(v) => dispatch({ type: "formFieldChanged", patch: { enabled: v } })}
+              />
               {t("Enable")}
             </div>
             {kind !== "shell" && (
@@ -881,7 +951,7 @@ function CustomToolDialog({
                 <Switch
                   aria-label={t("deferred (enable only for many rarely-used tools)")}
                   checked={deferred}
-                  onCheckedChange={(v) => setField({ deferred: v })}
+                  onCheckedChange={(v) => dispatch({ type: "formFieldChanged", patch: { deferred: v } })}
                 />
                 {t("deferred (enable only for many rarely-used tools)")}
               </div>
@@ -919,11 +989,11 @@ function CustomToolDialog({
 
         <Separator />
         <div className="flex items-center gap-2 p-4">
-          <Button size="sm" onClick={save} disabled={saveMutation.isPending}>
+          <Button size="sm" onClick={save} disabled={saveMutation.isPending || (!isNew && !ready)}>
             <SaveIcon /> {isNew ? t("Create") : t("Save")}
           </Button>
           {!isNew && (
-            <Button size="sm" variant="outline" className="text-destructive" onClick={del}>
+            <Button size="sm" variant="outline" className="text-destructive" onClick={del} disabled={!canDelete}>
               <Trash2Icon /> {t("Delete")}
             </Button>
           )}

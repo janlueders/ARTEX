@@ -6,6 +6,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { PlugZapIcon, SaveIcon } from "lucide-react";
 import { toast } from "sonner";
 
+import { ReadErrorNotice } from "@/components/read-error-notice";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -13,10 +14,11 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
-import { t } from "@/i18n";
+import { intlLocale, t } from "@/i18n";
 import { api } from "@/lib/api";
 import { POLL, writeQueryData } from "@/lib/query/client";
 import { queryKeys } from "@/lib/query/keys";
+import { useReadState } from "@/lib/query/use-fresh-read";
 import type { ChatBridge, ChatBridgeStatus } from "@/lib/types";
 
 import { chatBridgePageReducer, initialChatBridgePageState } from "./_state/chat-bridge-page.reducer";
@@ -52,31 +54,22 @@ export default function ChatBridgePage() {
   const { form, loaded } = state;
 
   const queryClient = useQueryClient();
-  const firstLoad = React.useRef(true);
   const bridges = useQuery({
     queryKey: queryKeys.chatBridges(),
-    queryFn: () =>
-      api
-        .chatBridges()
-        .catch((e: Error) => {
-          // A missed refresh is retried on the next tick; the status card keeps its last value.
-          if (firstLoad.current) toast.error(t("Failed to load the chat bot settings: {error}", { error: e.message }));
-          throw e;
-        })
-        .finally(() => {
-          firstLoad.current = false;
-        }),
+    queryFn: api.chatBridges,
     refetchInterval: STATUS_POLL_MS,
     ...POLL,
   });
   const bridge = bridges.data?.find((x) => x.kind === KIND);
+  // A missed refresh is retried on the next tick; the status card keeps its last value.
+  const bridgesSeen = useReadState(queryKeys.chatBridges(), { quietAfterSeen: true }).seen;
 
   // Only the status is refreshed; the form keeps what the operator is typing.
   React.useEffect(() => {
-    if (!loaded && bridges.isSuccess && bridges.isFetchedAfterMount && bridges.data) {
+    if (!loaded && bridgesSeen && bridges.data) {
       dispatch({ type: "formReset", bridge: bridges.data.find((x) => x.kind === KIND) });
     }
-  }, [loaded, bridges.isSuccess, bridges.isFetchedAfterMount, bridges.data]);
+  }, [loaded, bridgesSeen, bridges.data]);
 
   const storedToken = typeof bridge?.config.bot_token === "string" ? bridge.config.bot_token : "";
 
@@ -112,6 +105,7 @@ export default function ChatBridgePage() {
   const saving = save.isPending;
   const testing = test.isPending;
 
+  const statusKnown = bridges.data !== undefined;
   const status: ChatBridgeStatus = bridge?.status ?? { state: "off" };
   const chats = parseIDs(form.chats);
   const chatCount = chats.length;
@@ -134,21 +128,27 @@ export default function ChatBridgePage() {
         <CardHeader>
           <CardTitle className="flex items-center gap-2 text-base">
             {t("Status")}
-            <StatusBadge status={status} />
+            {statusKnown && <StatusBadge status={status} />}
           </CardTitle>
         </CardHeader>
         <CardContent className="grid gap-1 text-sm">
+          {!statusKnown &&
+            (bridges.isError ? (
+              <ReadErrorNotice error={bridges.error} onRetry={() => void bridges.refetch()} />
+            ) : (
+              <p className="text-muted-foreground">{t("Loading…")}</p>
+            ))}
           {status.bot && (
             <p>
               {t("Bot")}: <span className="font-mono">@{status.bot.username}</span>
             </p>
           )}
-          {status.state === "off" && (
+          {statusKnown && status.state === "off" && (
             <p className="text-muted-foreground">{t("The bot is off. Enter a token and switch it on.")}</p>
           )}
           {status.last_poll_at && (
             <p className="text-muted-foreground">
-              {t("Last poll: {time}", { time: new Date(status.last_poll_at).toLocaleString() })}
+              {t("Last poll: {time}", { time: new Date(status.last_poll_at).toLocaleString(intlLocale) })}
             </p>
           )}
           {status.state === "error" && status.last_error && (

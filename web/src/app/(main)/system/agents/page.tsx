@@ -7,6 +7,7 @@ import { Bot, PlusIcon, Trash2Icon } from "lucide-react";
 import { toast } from "sonner";
 
 import { AgentEditor } from "@/components/agent-editor";
+import { ReadErrorNotice } from "@/components/read-error-notice";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -38,14 +39,26 @@ import { t } from "@/i18n";
 import { api } from "@/lib/api";
 import { refreshQueries } from "@/lib/query/client";
 import { queryKeys } from "@/lib/query/keys";
+import { useReadState } from "@/lib/query/use-fresh-read";
 import type { Agent } from "@/lib/types";
 
 import { createAgentDialogReducer, initialCreateAgentDialogState } from "./_state/create-agent-dialog.reducer";
 
 // AgentGridCard is one clickable tile opening the agent's editor drawer. Custom
 // (non-builtin) agents get a delete button.
-function AgentGridCard({ agent, onOpen, onDeleted }: { agent: Agent; onOpen: () => void; onDeleted: () => void }) {
+function AgentGridCard({
+  agent,
+  canDelete,
+  onOpen,
+  onDeleted,
+}: {
+  agent: Agent;
+  canDelete: boolean;
+  onOpen: () => void;
+  onDeleted: () => void;
+}) {
   async function del() {
+    if (!canDelete) return;
     try {
       await api.deleteAgent(agent.key);
       toast.success(t('Agent "{name}" deleted', { name: agent.name }));
@@ -56,7 +69,7 @@ function AgentGridCard({ agent, onOpen, onDeleted }: { agent: Agent; onOpen: () 
   }
   return (
     <div className="hover:border-primary/50 group relative flex flex-col gap-2 rounded-lg border p-4 transition-colors">
-      <button type="button" onClick={onOpen} className="flex flex-col gap-2 text-left">
+      <button type="button" onClick={onOpen} className="flex flex-col gap-2 text-start">
         <div className="flex flex-wrap items-center gap-2">
           <Bot className="text-muted-foreground size-4" />
           <span className="text-sm font-medium">{agent.name}</span>
@@ -91,7 +104,7 @@ function AgentGridCard({ agent, onOpen, onDeleted }: { agent: Agent; onOpen: () 
             <Button
               variant="ghost"
               size="icon-sm"
-              className="text-muted-foreground hover:text-destructive absolute top-2 right-2 opacity-0 transition-opacity group-hover:opacity-100"
+              className="text-muted-foreground hover:text-destructive absolute top-2 end-2 opacity-0 transition-opacity group-hover:opacity-100"
               aria-label={t("Delete agent")}
             >
               <Trash2Icon className="size-3.5" />
@@ -108,7 +121,9 @@ function AgentGridCard({ agent, onOpen, onDeleted }: { agent: Agent; onOpen: () 
             </AlertDialogHeader>
             <AlertDialogFooter>
               <AlertDialogCancel>{t("Cancel")}</AlertDialogCancel>
-              <AlertDialogAction onClick={del}>{t("Delete")}</AlertDialogAction>
+              <AlertDialogAction onClick={del} disabled={!canDelete}>
+                {t("Delete")}
+              </AlertDialogAction>
             </AlertDialogFooter>
           </AlertDialogContent>
         </AlertDialog>
@@ -201,7 +216,9 @@ export default function AgentsPage() {
   const [editKey, setEditKey] = React.useState<string | null>(null);
 
   const queryClient = useQueryClient();
-  const agents = useQuery({ queryKey: queryKeys.agents(), queryFn: api.agents }).data ?? [];
+  const agentsQuery = useQuery({ queryKey: queryKeys.agents(), queryFn: api.agents });
+  const agents = agentsQuery.data ?? [];
+  const agentsSeen = useReadState(queryKeys.agents(), { silent: true }).seen;
   const reload = React.useCallback(() => {
     void refreshQueries(queryClient, { queryKey: queryKeys.agents() });
   }, [queryClient]);
@@ -228,15 +245,30 @@ export default function AgentsPage() {
       <Card>
         <CardHeader>
           <CardTitle>{t("Agent list")}</CardTitle>
-          <CardDescription>{t("{count} total", { count: agents.length })}</CardDescription>
+          <CardDescription>
+            {agentsQuery.data !== undefined && t("{count} total", { count: agents.length })}
+          </CardDescription>
         </CardHeader>
         <CardContent>
-          {agents.length === 0 ? (
+          {agentsQuery.isError && (
+            <div className="pb-3">
+              <ReadErrorNotice error={agentsQuery.error} onRetry={() => void agentsQuery.refetch()} />
+            </div>
+          )}
+          {agentsQuery.data === undefined ? (
+            !agentsQuery.isError && <p className="text-muted-foreground py-6 text-center text-sm">{t("Loading…")}</p>
+          ) : agents.length === 0 ? (
             <p className="text-muted-foreground py-6 text-center text-sm">{t("(no agents)")}</p>
           ) : (
             <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
               {agents.map((a) => (
-                <AgentGridCard key={a.key} agent={a} onOpen={() => setEditKey(a.key)} onDeleted={reload} />
+                <AgentGridCard
+                  key={a.key}
+                  agent={a}
+                  canDelete={agentsSeen}
+                  onOpen={() => setEditKey(a.key)}
+                  onDeleted={reload}
+                />
               ))}
             </div>
           )}

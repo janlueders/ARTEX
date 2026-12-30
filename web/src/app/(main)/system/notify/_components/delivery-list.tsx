@@ -2,7 +2,7 @@
 
 import * as React from "react";
 
-import { keepPreviousData, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { RefreshCwIcon, RotateCcwIcon } from "lucide-react";
 import { toast } from "sonner";
 
@@ -15,6 +15,7 @@ import { intlLocale, t } from "@/i18n";
 import { api } from "@/lib/api";
 import { refreshQueries } from "@/lib/query/client";
 import { queryKeys } from "@/lib/query/keys";
+import { useQueryErrorToast } from "@/lib/query/use-query-error-toast";
 import { statusMeta, toneClasses } from "@/lib/status";
 import type { NotificationChannel } from "@/lib/types";
 
@@ -30,16 +31,17 @@ export function DeliveryList({ channels }: { channels: NotificationChannel[] }) 
   const q = { channelId: channelID, state, page, pageSize };
   const deliveries = useQuery({
     queryKey: queryKeys.notifyDeliveries(q),
-    queryFn: () =>
-      api.notifyDeliveries(q).catch((e: Error) => {
-        toast.error(t("Failed to load delivery records: {error}", { error: e.message }));
-        throw e;
-      }),
-    placeholderData: keepPreviousData,
+    queryFn: () => api.notifyDeliveries(q),
   });
+  useQueryErrorToast(deliveries, (message) => t("Failed to load delivery records: {error}", { error: message }));
   const rows = deliveries.data?.deliveries ?? [];
   const total = deliveries.data?.total ?? 0;
   const loading = deliveries.isFetching;
+  const settledTotal = deliveries.isSuccess && !deliveries.isFetching ? total : null;
+  React.useEffect(() => {
+    if (settledTotal !== null) dispatch({ type: "pageClamped", total: settledTotal });
+  }, [settledTotal]);
+  const emptyLabel = deliveries.isError ? t("Failed to load") : t("No delivery records");
 
   async function retry(id: number) {
     try {
@@ -52,7 +54,6 @@ export function DeliveryList({ channels }: { channels: NotificationChannel[] }) 
   }
 
   const maxPage = Math.max(1, page, Math.ceil(total / pageSize));
-  const emptyLabel = deliveries.isError ? t("Failed to load") : t("No delivery records");
 
   return (
     <div className="flex flex-col gap-3">
@@ -63,7 +64,7 @@ export function DeliveryList({ channels }: { channels: NotificationChannel[] }) 
             dispatch({ type: "filtersChanged", patch: { channelID: v === "all" ? undefined : Number(v) } });
           }}
         >
-          <SelectTrigger size="sm" className="w-44">
+          <SelectTrigger size="sm" className="w-44" aria-label={t("Channel")}>
             <SelectValue placeholder={t("All channels")} />
           </SelectTrigger>
           <SelectContent>
@@ -81,7 +82,7 @@ export function DeliveryList({ channels }: { channels: NotificationChannel[] }) 
             dispatch({ type: "filtersChanged", patch: { state: v === "all" ? undefined : v } });
           }}
         >
-          <SelectTrigger size="sm" className="w-32">
+          <SelectTrigger size="sm" className="w-32" aria-label={t("Status")}>
             <SelectValue placeholder={t("All statuses")} />
           </SelectTrigger>
           <SelectContent>
@@ -96,7 +97,7 @@ export function DeliveryList({ channels }: { channels: NotificationChannel[] }) 
         <Button size="sm" variant="outline" onClick={() => void deliveries.refetch()} disabled={loading}>
           <RefreshCwIcon className={loading ? "animate-spin" : ""} /> {t("Refresh")}
         </Button>
-        <span className="text-muted-foreground ml-auto text-xs">{t("{count} in total", { count: total })}</span>
+        <span className="text-muted-foreground ms-auto text-xs">{t("{count} in total", { count: total })}</span>
       </div>
 
       <Card className="py-0">

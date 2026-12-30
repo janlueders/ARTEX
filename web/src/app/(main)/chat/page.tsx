@@ -2,7 +2,6 @@
 
 import * as React from "react";
 
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ArrowUpIcon,
   Bot,
@@ -54,6 +53,7 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Spinner } from "@/components/ui/spinner";
+import { Switch } from "@/components/ui/switch";
 import { useQueryState } from "@/hooks/use-query-state";
 import { useSideQuestions } from "@/hooks/use-side-questions";
 import { intlLocale, t } from "@/i18n";
@@ -63,17 +63,16 @@ import { shouldSubmitOnKey, useChatSendMode } from "@/lib/chat-send-mode";
 import { formatBytes, formatTokens } from "@/lib/format";
 import { getLocalStorageValue, removeLocalStorageValue, setLocalStorageValue } from "@/lib/local-storage.client";
 import { updateQuery } from "@/lib/navigation";
-import { POLL, refreshQueries, writeQueryData } from "@/lib/query/client";
-import { queryKeys } from "@/lib/query/keys";
+import { conversationPollDelay } from "@/lib/polling";
 import { isBtwCommand } from "@/lib/side-questions";
 import type { Activity, Agent, ChatAttachment, Conversation, LLMProfile } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
 import {
+  type ComposerDraft,
   chatPageReducer,
   conversationIsPinned,
   initChatPageState,
-  withStartedConversation,
 } from "./_state/chat-page.reducer";
 import { chatViewReducer, initChatViewState } from "./_state/chat-view.reducer";
 import { draftChatReducer, initialDraftChatState } from "./_state/draft-chat.reducer";
@@ -91,8 +90,6 @@ const COLLAPSED_AGENTS_KEY = "artex.chat.collapsed-agents";
 // sidebar links to a bare /chat, so without this, coming back from another page
 // always lands on the empty draft view. A ?c= in the URL takes precedence.
 const LAST_CONVERSATION_KEY = "artex.chat.last-conversation";
-
-const NO_CONVERSATIONS: Conversation[] = [];
 
 // AgentGroup is one collapsible section of the left rail: all unpinned
 // conversations of a single agent, newest activity first.
@@ -195,8 +192,9 @@ function Composer({
               {onRemoveAttachment && (
                 <button
                   type="button"
-                  className="ml-0.5 text-muted-foreground hover:text-foreground"
+                  className="ms-0.5 text-muted-foreground hover:text-foreground"
                   onClick={() => onRemoveAttachment(a.path)}
+                  aria-label={t("Remove")}
                   title={t("Remove")}
                 >
                   <XIcon className="size-3" />
@@ -206,8 +204,8 @@ function Composer({
           ))}
         </div>
       )}
-      <div className="flex flex-wrap items-center gap-2">
-        {leftSlot ? <div className="w-full sm:w-auto">{leftSlot}</div> : null}
+      <div className="flex flex-wrap items-start gap-2">
+        {leftSlot ? <div className="mt-1 w-full sm:w-auto">{leftSlot}</div> : null}
         {onPickFiles && (
           <>
             <input
@@ -224,10 +222,12 @@ function Composer({
               }}
             />
             <Button
+              className="mt-1"
               size="icon"
               variant="ghost"
               onClick={() => fileInputRef.current?.click()}
               disabled={disabled || uploading}
+              aria-label={t("Upload files")}
               title={t("Upload files")}
             >
               {uploading ? <Loader2Icon className="size-4 animate-spin" /> : <PaperclipIcon className="size-4" />}
@@ -235,6 +235,7 @@ function Composer({
           </>
         )}
         <MentionTextarea
+          aria-label={t("Type a message, @ to reference records, Enter to send")}
           className="max-h-40 min-h-10 min-w-0 flex-1 resize-none"
           rows={1}
           placeholder={placeholder}
@@ -244,18 +245,33 @@ function Composer({
           onKeyDown={onKeyDown}
         />
         {running && allowBtw && isBtwCommand(value) && (
-          <Button size="icon" onClick={onSend} aria-label={t("Send side question")} title={t("Send side question")}>
+          <Button
+            className="mt-1"
+            size="icon"
+            onClick={onSend}
+            aria-label={t("Send side question")}
+            title={t("Send side question")}
+          >
             <ArrowUpIcon />
           </Button>
         )}
         {running ? (
           // while a run is in flight the send button becomes a stop button —
           // aborts just this session (the trigger queue keeps going).
-          <Button size="icon" variant="destructive" onClick={onStop} disabled={stopDisabled} title={t("Stop this run")}>
+          <Button
+            className="mt-1"
+            size="icon"
+            variant="destructive"
+            onClick={onStop}
+            disabled={stopDisabled}
+            aria-label={t("Stop this run")}
+            title={t("Stop this run")}
+          >
             <Square className="size-3.5 fill-current" />
           </Button>
         ) : (
           <Button
+            className="mt-1"
             size="icon"
             onClick={onSend}
             disabled={disabled || (!value.trim() && atts.length === 0)}
@@ -321,7 +337,7 @@ function LLMProfileRow({
               setOpen(false);
             }}
             className={cn(
-              "flex w-full flex-col rounded px-2 py-1.5 text-left hover:bg-accent",
+              "flex w-full flex-col rounded px-2 py-1.5 text-start hover:bg-accent",
               selected == null && "bg-accent",
             )}
           >
@@ -343,7 +359,7 @@ function LLMProfileRow({
                 setOpen(false);
               }}
               className={cn(
-                "flex w-full flex-col rounded px-2 py-1.5 text-left hover:bg-accent",
+                "flex w-full flex-col rounded px-2 py-1.5 text-start hover:bg-accent",
                 selected === Number(p.id) && "bg-accent",
               )}
             >
@@ -373,34 +389,24 @@ function DraftChat({
   agents: Agent[];
   profiles: LLMProfile[];
   defaultAgentKey?: string | null;
-  onStarted: (c: Conversation, pending?: { input?: string; attachments?: ChatAttachment[] }) => void;
+  onStarted: (c: Conversation, pending?: { input?: string; attachments?: ChatAttachment[] }, select?: boolean) => void;
 }) {
   const [state, dispatch] = React.useReducer(draftChatReducer, null, () => ({
     ...initialDraftChatState,
     form: { ...initialDraftChatState.form, agentKey: resolveDraftAgentKey("", agents, defaultAgentKey, true) },
   }));
   const { agentKey, llmProfileId, input } = state.form;
-  const sendFirst = useMutation({
-    mutationFn: async ({ agentKey, msg }: { agentKey: string; msg: string }) => {
-      const c = await api.createConversation(agentKey, "", llmProfileId);
-      await api.sendConversationMessage(c.id, msg);
-      return c;
-    },
-    onSuccess: (c) => onStarted(c),
-    onError: (e) => toast.error(t("Send failed: {error}", { error: e.message })),
-  });
-  const uploadFirst = useMutation({
-    mutationFn: async ({ agentKey, files }: { agentKey: string; files: File[]; input: string }) => {
-      const c = await api.createConversation(agentKey, "", llmProfileId);
-      const r = await api.chatUpload("session", `conv-${c.id}`, files);
-      return { c, attachments: r.attachments };
-    },
-    onSuccess: ({ c, attachments }, { input }) => onStarted(c, { input, attachments }),
-    onError: (e) => toast.error(t("Upload failed: {error}", { error: e.message })),
-  });
-  const sending = sendFirst.isPending || sendFirst.isSuccess;
-  const uploading = uploadFirst.isPending || uploadFirst.isSuccess;
+  const sending = state.requests.send.pending;
+  const uploading = state.requests.upload.pending;
   const prevDefaultAgentKey = React.useRef<string | null>(defaultAgentKey);
+  // False once the user has left this draft while a request was still pending.
+  const mounted = React.useRef(true);
+  React.useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
 
   // Default to the active agent filter (falling back to Auto) on load and
   // whenever the sidebar agent filter changes.
@@ -412,10 +418,21 @@ function DraftChat({
 
   const agent = agents.find((a) => a.key === agentKey);
 
-  function send() {
+  async function send() {
     const msg = input.trim();
     if (!msg || !agentKey || sending) return;
-    sendFirst.mutate({ agentKey, msg });
+    dispatch({ type: "request/started", key: "send" });
+    let created: Conversation | undefined;
+    try {
+      created = await api.createConversation(agentKey, "", llmProfileId);
+      await api.sendConversationMessage(created.id, msg);
+      onStarted(created);
+    } catch (e) {
+      toast.error(t("Send failed: {error}", { error: (e as Error).message }));
+      dispatch({ type: "request/finished", key: "send" });
+      // The conversation already exists: keep the text in it, and open it unless the user has moved on.
+      if (created) onStarted(created, { input: msg }, mounted.current);
+    }
   }
 
   // Attachments need a conversation to own the uploads dir (sessions/conv-<id>/),
@@ -423,14 +440,24 @@ function DraftChat({
   // into it, then hands off to ChatView carrying the typed text + attachments (the
   // user sends from there). Mirrors the task main-agent console's upload, adapted to
   // the ChatGPT-style lazy-create flow.
-  function pickFiles(files: File[]) {
+  async function pickFiles(files: File[]) {
     if (files.length === 0 || !agentKey || uploading || sending) return;
-    uploadFirst.mutate({ agentKey, files, input });
+    dispatch({ type: "request/started", key: "upload" });
+    let created: Conversation | undefined;
+    try {
+      created = await api.createConversation(agentKey, "", llmProfileId);
+      const r = await api.chatUpload("session", `conv-${created.id}`, files);
+      onStarted(created, { input, attachments: r.attachments });
+    } catch (e) {
+      toast.error(t("Upload failed: {error}", { error: (e as Error).message }));
+      dispatch({ type: "request/finished", key: "upload" });
+      if (created) onStarted(created, { input }, mounted.current);
+    }
   }
 
   const agentPicker = (
     <Select value={agentKey} onValueChange={(key) => dispatch({ type: "agentChanged", agentKey: key })}>
-      <SelectTrigger className="w-full sm:w-40">
+      <SelectTrigger className="w-full sm:w-40" aria-label={t("Select an agent…")}>
         <SelectValue placeholder={t("Select an agent…")} />
       </SelectTrigger>
       <SelectContent>
@@ -494,30 +521,57 @@ function ChatView({
   agents,
   profiles,
   initial,
+  onDraftChanged,
+  onSendFailed,
+  onAttachmentsUploaded,
   onTitleMaybeChanged,
   onConvUpdated,
 }: {
   conv: Conversation;
   agents: Agent[];
   profiles: LLMProfile[];
-  // pending text + already-uploaded attachments handed off from a draft that
-  // created this conversation via the paperclip (consumed once, on mount).
-  initial?: { input?: string; attachments?: ChatAttachment[] };
+  // Unsent text + already-uploaded attachments to start from (read once, on mount).
+  initial?: ComposerDraft;
+  onDraftChanged: (id: number, draft: ComposerDraft) => void;
+  onSendFailed: (id: number, draft: ComposerDraft) => void;
+  onAttachmentsUploaded: (id: number, attachments: ChatAttachment[]) => void;
   onTitleMaybeChanged: () => void;
   onConvUpdated: () => void;
 }) {
   const approvalFocus: ReturnType<typeof useApprovalFocus> = useApprovalFocus({ conversationId: conv.id });
   // Upload method 1: already-uploaded attachments (stored under sessions/conv-<id>/uploads/) are sent with the next message.
   const [state, dispatch] = React.useReducer(chatViewReducer, initial, initChatViewState);
-  const { messages, running, historyLoaded, hasMore } = state.transcript;
+  const { messages, running, initialHistory, hasMore } = state.transcript;
   const { input, attachments } = state.composer;
+  // Keep the page's draft in step, so reopening restores only what is still unsent.
+  React.useEffect(() => {
+    onDraftChanged(conv.id, { input, attachments });
+  }, [conv.id, input, attachments, onDraftChanged]);
+  const sending = state.requests.send.pending;
+  const stopping = state.requests.stop.pending;
+  const uploading = state.requests.upload.pending;
   const cursorRef = React.useRef(0); // newest loaded id — incremental-tail anchor
   const earliestRef = React.useRef(0); // earliest loaded id — reverse-pagination anchor
   const hasMoreRef = React.useRef(false); // older history remains above the loaded window
   const loadingMoreRef = React.useRef(false); // guard: one scroll-up load at a time
   const agent = agents.find((a) => a.key === conv.agent_key);
   const currentProfileId = conv.llm_profile_id ?? null;
+  const turboOn = conv.turbo ?? true;
+  const [turboBusy, setTurboBusy] = React.useState(false);
   const side = useSideQuestions(`/api/conversations/${conv.id}`);
+
+  async function toggleTurbo(next: boolean) {
+    if (turboBusy) return;
+    setTurboBusy(true);
+    try {
+      await api.setConversationTurbo(conv.id, next);
+      onConvUpdated();
+    } catch (e) {
+      toast.error((e as Error).message);
+    } finally {
+      setTurboBusy(false);
+    }
+  }
 
   async function changeProfile(id: number | null) {
     try {
@@ -576,25 +630,27 @@ function ChatView({
     if (conv.running) dispatch({ type: "transcriptChanged", patch: { running: true } });
   }, [conv.running]);
 
-  // poll while a turn is running: pull new steps after the cursor.
+  // Wait for the initial history cursor before draining the tail. Starting at
+  // zero on open would replay the entire thread alongside the latest page.
   React.useEffect(() => {
-    if (!running) return;
+    if (!running || initialHistory === "pending") return;
     let live = true;
     let timer: ReturnType<typeof setTimeout>;
     const tick = async () => {
-      let keepPolling = true;
+      let delay: number | null = 1000;
       try {
-        const r = await api.conversationMessages(conv.id, cursorRef.current);
+        const since = cursorRef.current;
+        const r = await api.conversationMessages(conv.id, since);
         if (!live) return;
-        dispatch({ type: "messagesPolled", items: r.items, running: r.running });
+        delay = conversationPollDelay(since, r, initialHistory);
+        dispatch({ type: "messagesPolled", items: r.items, running: delay !== null });
         cursorRef.current = Math.max(cursorRef.current, r.cursor);
-        keepPolling = r.running;
-        if (!r.running) onTitleMaybeChanged(); // first-turn auto-title landed
+        if (delay === null) onTitleMaybeChanged(); // first-turn auto-title landed
       } catch {
         /* transient — keep polling */
       } finally {
         // Slow responses must not overlap another poll with the same cursor.
-        if (live && keepPolling) timer = setTimeout(() => void tick(), 1000);
+        if (live && delay !== null) timer = setTimeout(() => void tick(), delay);
       }
     };
     void tick();
@@ -602,7 +658,7 @@ function ChatView({
       live = false;
       clearTimeout(timer);
     };
-  }, [running, conv.id, onTitleMaybeChanged]);
+  }, [running, initialHistory, conv.id, onTitleMaybeChanged]);
 
   const loadFocusPage = React.useCallback(
     (before: number) => api.conversationHistory(conv.id, before, HISTORY_PAGE),
@@ -615,7 +671,7 @@ function ChatView({
   }, []);
   const focusHistory: ReturnType<typeof useApprovalHistory> = useApprovalHistory(
     approvalFocus.state?.source,
-    historyLoaded,
+    initialHistory !== "pending",
     messages,
     loadFocusPage,
     mergeFocusPage,
@@ -627,38 +683,33 @@ function ChatView({
     () => (contentRef.current?.closest('[data-slot="scroll-area-viewport"]') as HTMLElement | null) ?? null,
     [],
   );
-  // Scroll-up loads one older page and prepends it, preserving the visual position
-  // so the view doesn't jump (record height/offset before, restore the delta after).
-  const loadEarlier = React.useCallback(async () => {
-    if (loadingMoreRef.current || !hasMoreRef.current) return;
-    const vp = viewport();
-    if (!vp) return;
-    loadingMoreRef.current = true;
-    const prevH = vp.scrollHeight;
-    const prevTop = vp.scrollTop;
-    try {
-      const r = await api.conversationHistory(conv.id, earliestRef.current, HISTORY_PAGE);
-      dispatch({ type: "olderHistoryMerged", items: r.items, hasMore: r.hasMore });
-      if (r.items.length) earliestRef.current = r.items[0].seq;
-      hasMoreRef.current = r.hasMore;
-      requestAnimationFrame(() => {
-        const v = viewport();
-        if (v) v.scrollTop = prevTop + (v.scrollHeight - prevH);
-      });
-    } catch {
-      /* transient — a later scroll retries */
-    } finally {
-      loadingMoreRef.current = false;
-    }
-  }, [conv.id, viewport]);
+  // Scroll-up loads one older page and preserves the visible row unless the reader jumps to the end.
+  const loadEarlier = React.useCallback(
+    async (restoreAfterPrepend: () => void) => {
+      if (loadingMoreRef.current || !hasMoreRef.current) return;
+      loadingMoreRef.current = true;
+      try {
+        const r = await api.conversationHistory(conv.id, earliestRef.current, HISTORY_PAGE);
+        dispatch({ type: "olderHistoryMerged", items: r.items, hasMore: r.hasMore });
+        if (r.items.length) earliestRef.current = r.items[0].seq;
+        hasMoreRef.current = r.hasMore;
+        requestAnimationFrame(restoreAfterPrepend);
+      } catch {
+        /* transient — a later scroll retries */
+      } finally {
+        loadingMoreRef.current = false;
+      }
+    },
+    [conv.id],
+  );
   const ignoreTranscriptScroll = React.useCallback(
     () => Boolean(approvalFocus.state && !focusHistory.ready),
     [approvalFocus.state, focusHistory.ready],
   );
   const handleTranscriptScroll = React.useCallback(
-    (vp: HTMLElement) => {
+    (vp: HTMLElement, restoreAfterPrepend: () => void) => {
       if (approvalFocus.state && !focusHistory.ready) return;
-      if (vp.scrollTop <= 80) void loadEarlier(); // near top → pull an older page
+      if (vp.scrollTop <= 80) void loadEarlier(restoreAfterPrepend); // near top → pull an older page
     },
     [approvalFocus.state, focusHistory.ready, loadEarlier],
   );
@@ -712,50 +763,56 @@ function ChatView({
 
   // pickFiles uploads into this conversation's session dir (sessions/conv-<id>/
   // uploads/) and queues the returned metadata to send with the next message.
-  const upload = useMutation({
-    mutationFn: (files: File[]) => api.chatUpload("session", `conv-${conv.id}`, files),
-    onSuccess: (r) => dispatch({ type: "attachmentsUploaded", attachments: r.attachments }),
-    onError: (e) => toast.error(t("Upload failed: {error}", { error: e.message })),
-  });
-  const uploading = upload.isPending;
-  function pickFiles(files: File[]) {
+  async function pickFiles(files: File[]) {
     if (files.length === 0) return;
-    upload.mutate(files);
+    dispatch({ type: "request/started", key: "upload" });
+    try {
+      const r = await api.chatUpload("session", `conv-${conv.id}`, files);
+      dispatch({ type: "attachmentsUploaded", attachments: r.attachments });
+      // also in the page's draft, in case this conversation was left meanwhile
+      onAttachmentsUploaded(conv.id, r.attachments);
+    } catch (e) {
+      toast.error(t("Upload failed: {error}", { error: (e as Error).message }));
+    } finally {
+      dispatch({ type: "request/finished", key: "upload" });
+    }
   }
 
-  const sendMessage = useMutation({
-    mutationFn: ({ msg, atts }: { msg: string; atts: ChatAttachment[] }) =>
-      api.sendConversationMessage(conv.id, msg, atts.length ? atts : undefined),
-    // The live loop pulls the persisted human turn immediately. Sharing that
-    // fetch avoids racing a separate post-send request against the poller.
-    onSuccess: () => dispatch({ type: "transcriptChanged", patch: { running: true } }),
-    onError: (e, { msg, atts }) => {
-      toast.error(t("Send failed: {error}", { error: e.message }));
-      // restore so the user doesn't lose their text and attachments
-      dispatch({ type: "messageSendFailed", input: msg, attachments: atts });
-    },
-  });
-  const sending = sendMessage.isPending;
-  function send() {
+  async function send() {
     const msg = input.trim();
     const atts = attachments;
     if (side.handleCommand(msg, () => dispatch({ type: "composerChanged", patch: { input: "" } }))) return;
     if ((!msg && atts.length === 0) || sending || running) return;
     dispatch({ type: "messageSendStarted" });
-    sendMessage.mutate({ msg, atts });
+    try {
+      await api.sendConversationMessage(conv.id, msg, atts.length ? atts : undefined);
+      // The live loop pulls the persisted human turn immediately. Sharing that
+      // fetch avoids racing a separate post-send request against the poller.
+      dispatch({ type: "transcriptChanged", patch: { running: true } });
+    } catch (e) {
+      toast.error(t("Send failed: {error}", { error: (e as Error).message }));
+      // restore so the user doesn't lose their text and attachments, here and in
+      // the page's draft in case this conversation was left meanwhile
+      dispatch({ type: "messageSendFailed", input: msg, attachments: atts });
+      onSendFailed(conv.id, { input: msg, attachments: atts });
+    } finally {
+      dispatch({ type: "request/finished", key: "send" });
+    }
   }
 
   // stop aborts the in-flight run for this conversation. running flips to false on
   // the next 1s poll once the backend unwinds the agent; the trigger queue is not
   // affected — the agent's next queued fire still starts.
-  const stopRun = useMutation({
-    mutationFn: () => api.stopConversation(conv.id),
-    onError: (e) => toast.error(t("Stop failed: {error}", { error: e.message })),
-  });
-  const stopping = stopRun.isPending;
-  function stop() {
+  async function stop() {
     if (stopping) return;
-    stopRun.mutate();
+    dispatch({ type: "request/started", key: "stop" });
+    try {
+      await api.stopConversation(conv.id);
+    } catch (e) {
+      toast.error(t("Stop failed: {error}", { error: (e as Error).message }));
+    } finally {
+      dispatch({ type: "request/finished", key: "stop" });
+    }
   }
 
   return (
@@ -775,7 +832,28 @@ function ChatView({
         )}
         {running && <LiveBadge />}
         <SideQuestionButton side={side} />
-        <div className="text-muted-foreground ml-auto flex min-w-0 max-w-full items-center justify-end gap-x-3 gap-y-1 text-xs max-sm:w-full max-sm:flex-wrap">
+        <label
+          htmlFor={`conv-turbo-${conv.id}`}
+          title={t("Turbo mode (accept approvals automatically)")}
+          className={cn(
+            "flex shrink-0 cursor-pointer items-center gap-1.5 rounded-md border px-2 py-0.5 text-xs transition-colors",
+            turboOn
+              ? "border-amber-500/40 bg-amber-500/10 text-amber-600 dark:text-amber-400"
+              : "text-muted-foreground",
+          )}
+        >
+          <ZapIcon className="size-3 shrink-0" />
+          <span>{t("Turbo")}</span>
+          <Switch
+            id={`conv-turbo-${conv.id}`}
+            aria-label={t("Turbo mode (accept approvals automatically)")}
+            checked={turboOn}
+            disabled={turboBusy}
+            onCheckedChange={(checked) => void toggleTurbo(checked)}
+            className="scale-75"
+          />
+        </label>
+        <div className="text-muted-foreground ms-auto flex min-w-0 max-w-full items-center justify-end gap-x-3 gap-y-1 text-xs max-sm:w-full max-sm:flex-wrap">
           {tokenTotal.turns > 0 && (
             <span title={t("Agent loop turns (model calls)")} className="tabular-nums">
               {t("{count} turns", { count: tokenTotal.turns })}
@@ -907,7 +985,7 @@ const ConversationItem = React.memo(function ConversationItem({
   return (
     <div
       className={cn(
-        "group flex min-w-0 items-center gap-1 rounded-md pr-1 transition-colors",
+        "group flex min-w-0 items-center gap-1 rounded-md pe-1 transition-colors",
         active ? "bg-accent text-accent-foreground" : "hover:bg-accent/50",
       )}
     >
@@ -916,7 +994,7 @@ const ConversationItem = React.memo(function ConversationItem({
           checked={selectedForDelete}
           onCheckedChange={(checked) => onSelectedForDeleteChange(conv.id, checked === true)}
           aria-label={t('Select conversation "{title}"', { title: conv.title || t("New conversation") })}
-          className="ml-1 shrink-0"
+          className="ms-1 shrink-0"
         />
       )}
       {renaming ? (
@@ -943,7 +1021,7 @@ const ConversationItem = React.memo(function ConversationItem({
           onClick={() => onSelect(conv.id)}
           onDoubleClick={() => onStartRename(conv)}
           title={t("Double-click to rename")}
-          className="min-w-0 flex-1 rounded-md px-2 py-1.5 text-left"
+          className="min-w-0 flex-1 rounded-md px-2 py-1.5 text-start"
         >
           <div className="flex min-w-0 items-center gap-1.5">
             {pinned && <PinIcon className="text-primary size-3 shrink-0" aria-label={t("Pinned")} />}
@@ -1044,7 +1122,7 @@ function AgentGroupHeader({
       aria-expanded={!collapsed}
       title={collapsed ? t('Expand "{name}"', { name: group.name }) : t('Collapse "{name}"', { name: group.name })}
       className={cn(
-        "sticky top-0 z-10 flex min-w-0 items-center gap-1.5 rounded-md bg-card px-1.5 py-1 text-left font-medium text-[11px] transition-colors hover:bg-accent/50",
+        "sticky top-0 z-10 flex min-w-0 items-center gap-1.5 rounded-md bg-card px-1.5 py-1 text-start font-medium text-[11px] transition-colors hover:bg-accent/50",
         collapsed && hasActive ? "text-foreground" : "text-muted-foreground",
       )}
     >
@@ -1070,19 +1148,8 @@ function AgentGroupHeader({
 
 export default function ChatPage() {
   const [state, dispatch] = React.useReducer(chatPageReducer, undefined, initChatPageState);
-  const queryClient = useQueryClient();
-  const agents = useQuery({ queryKey: queryKeys.agents(), queryFn: api.agents }).data ?? [];
-  const profiles = useQuery({ queryKey: queryKeys.llmProfiles(), queryFn: api.llmProfiles }).data ?? [];
-  // One list poll supplies runtime state for all sidebar rows, including the
-  // unselected ones.
-  const conversationsQuery = useQuery({
-    queryKey: queryKeys.conversations(),
-    queryFn: api.conversations,
-    refetchInterval: 2000,
-    ...POLL,
-  });
-  const convs = conversationsQuery.data ?? NO_CONVERSATIONS;
-  const convsLoaded = conversationsQuery.isSuccess;
+  const { agents, profiles } = state.catalog;
+  const { items: convs, loaded: convsLoaded } = state.list;
   const [conversationID] = useQueryState("c", "");
   const selectedId = /^[1-9]\d*$/.test(conversationID) ? Number(conversationID) : null;
   const setSelectedId = React.useCallback((next: React.SetStateAction<number | null>) => {
@@ -1098,7 +1165,8 @@ export default function ChatPage() {
   // selectionMode gates the multi-select UI: off by default (clean list, no
   // checkboxes); the header "Select" button turns it on, "Done" turns it off and
   // clears the selection.
-  const { selectionMode, selection: selectedConversationIds, bulkDeleteOpen, pendingByConv } = state;
+  const { selectionMode, selection: selectedConversationIds, bulkDeleteOpen, draftByConv } = state;
+  const bulkDeleting = state.requests.bulkDelete.pending;
   const selectConversation = React.useCallback(
     (id: number | null) => {
       setSelectedId(id);
@@ -1106,9 +1174,62 @@ export default function ChatPage() {
     [setSelectedId],
   );
 
-  const reloadConvs = React.useCallback(() => {
-    void refreshQueries(queryClient, { queryKey: queryKeys.conversations() });
-  }, [queryClient]);
+  const saveDraft = React.useCallback((id: number, draft: ComposerDraft) => {
+    dispatch({ type: "draftChanged", id, draft });
+  }, []);
+
+  const keepRejectedDraft = React.useCallback((id: number, draft: ComposerDraft) => {
+    dispatch({ type: "sendFailed", id, draft });
+  }, []);
+
+  const keepUploadedAttachments = React.useCallback((id: number, attachments: ChatAttachment[]) => {
+    dispatch({ type: "attachmentsUploaded", id, attachments });
+  }, []);
+
+  const conversationListSeq = React.useRef(0);
+  const reloadConvs = React.useCallback(async () => {
+    const seq = ++conversationListSeq.current;
+    try {
+      const items = await api.conversations();
+      if (seq === conversationListSeq.current) {
+        dispatch({ type: "list/loaded", items });
+        dispatch({ type: "list/loadFinished" });
+      }
+    } catch {
+      // Preserve the selected transcript and list on a transient poll failure.
+    }
+  }, []);
+  React.useEffect(() => {
+    api
+      .agents()
+      .then((items) => dispatch({ type: "catalogChanged", patch: { agents: items } }))
+      .catch(() => {
+        /* Agent metadata is optional for rendering an existing conversation. */
+      });
+    api
+      .llmProfiles()
+      .then((items) => dispatch({ type: "catalogChanged", patch: { profiles: items } }))
+      .catch(() => {
+        /* The conversation remains usable without profile labels. */
+      });
+  }, []);
+
+  // One list poll supplies runtime state for all sidebar rows, including the
+  // unselected ones. Await completion so slow requests do not overlap.
+  React.useEffect(() => {
+    let disposed = false;
+    let timer: ReturnType<typeof setTimeout>;
+    async function poll() {
+      await reloadConvs();
+      if (!disposed) timer = setTimeout(() => void poll(), 2000);
+    }
+    void poll();
+    return () => {
+      disposed = true;
+      conversationListSeq.current++;
+      clearTimeout(timer);
+    };
+  }, [reloadConvs]);
 
   React.useEffect(() => {
     dispatch({ type: "selection/pruned", keep: convs.map((conversation) => conversation.id) });
@@ -1228,7 +1349,7 @@ export default function ChatPage() {
         await api.deleteConversation(id);
         setSelectedId((current) => (current === id ? null : current));
         dispatch({ type: "conversationDeleted", id });
-        reloadConvs();
+        void reloadConvs();
       } catch (e) {
         toast.error(t("Delete failed: {error}", { error: (e as Error).message }));
       }
@@ -1236,10 +1357,13 @@ export default function ChatPage() {
     [reloadConvs, setSelectedId],
   );
 
-  const bulkDelete = useMutation({
-    mutationFn: async (ids: number[]) => {
-      const deleted = new Set<number>();
-      const failed: { id: number; error: string }[] = [];
+  async function deleteSelectedConversations() {
+    const ids = [...selectedConversationIds];
+    if (ids.length === 0 || bulkDeleting) return;
+    dispatch({ type: "request/started", key: "bulkDelete" });
+    const deleted = new Set<number>();
+    const failed: { id: number; error: string }[] = [];
+    try {
       for (let offset = 0; offset < ids.length; offset += 100) {
         const result = await api.deleteConversations(ids.slice(offset, offset + 100));
         for (const item of result.items) {
@@ -1247,9 +1371,6 @@ export default function ChatPage() {
           else failed.push({ id: item.id, error: item.error ?? t("conversation not found") });
         }
       }
-      return { deleted, failed };
-    },
-    onSuccess: ({ deleted, failed }) => {
       if (deleted.has(selectedId ?? -1)) selectConversation(null);
       if (deleted.size > 0) toast.success(t("Deleted {count} conversations", { count: deleted.size }));
       if (failed.length > 0) {
@@ -1267,16 +1388,15 @@ export default function ChatPage() {
       // Fully successful → return to the clean list; keep selection mode on if
       // some failed so the user can retry the remaining ones.
       dispatch({ type: "bulkDeleteSettled", deleted: [...deleted], allSucceeded: failed.length === 0 });
-    },
-    onError: (error) => toast.error(t("Bulk delete failed: {error}", { error: error.message })),
-    onSettled: reloadConvs,
-  });
-  const bulkDeleting = bulkDelete.isPending;
-
-  function deleteSelectedConversations() {
-    const ids = [...selectedConversationIds];
-    if (ids.length === 0 || bulkDeleting) return;
-    bulkDelete.mutate(ids);
+      void reloadConvs();
+    } catch (error) {
+      toast.error(t("Bulk delete failed: {error}", { error: (error as Error).message }));
+      // Earlier batches may have succeeded: uncheck those and drop their drafts.
+      for (const id of deleted) dispatch({ type: "conversationDeleted", id });
+      void reloadConvs();
+    } finally {
+      dispatch({ type: "request/finished", key: "bulkDelete" });
+    }
   }
 
   const togglePinned = React.useCallback(
@@ -1284,7 +1404,7 @@ export default function ChatPage() {
       const pinned = conversationIsPinned(conversation);
       try {
         await api.pinConversation(conversation.id, !pinned);
-        reloadConvs();
+        void reloadConvs();
       } catch (e) {
         const error = (e as Error).message;
         toast.error(pinned ? t("Failed to unpin: {error}", { error }) : t("Failed to pin: {error}", { error }));
@@ -1304,7 +1424,7 @@ export default function ChatPage() {
       if (!title) return;
       try {
         await api.renameConversation(id, title);
-        reloadConvs();
+        void reloadConvs();
       } catch (e) {
         toast.error(t("Rename failed: {error}", { error: (e as Error).message }));
       }
@@ -1481,7 +1601,10 @@ export default function ChatPage() {
               conv={selected}
               agents={agents}
               profiles={profiles}
-              initial={pendingByConv[selected.id]}
+              initial={draftByConv[selected.id]}
+              onDraftChanged={saveDraft}
+              onSendFailed={keepRejectedDraft}
+              onAttachmentsUploaded={keepUploadedAttachments}
               onTitleMaybeChanged={reloadConvs}
               onConvUpdated={reloadConvs}
             />
@@ -1494,16 +1617,13 @@ export default function ChatPage() {
               agents={chatAgents}
               profiles={profiles}
               defaultAgentKey={agentFilter}
-              onStarted={(c, pending) => {
+              onStarted={(c, pending, select = true) => {
                 // Insert the new conversation immediately so `selected` resolves to
                 // it on this render (switching to ChatView right away, before the
                 // async reloadConvs lands); reloadConvs then reconciles titles etc.
-                void writeQueryData<Conversation[]>(queryClient, queryKeys.conversations(), (items) =>
-                  withStartedConversation(items ?? [], c),
-                );
                 dispatch({ type: "conversationStarted", conversation: c, pending });
-                setSelectedId(c.id);
-                reloadConvs();
+                if (select) setSelectedId(c.id);
+                void reloadConvs();
               }}
             />
           )}
@@ -1528,7 +1648,7 @@ export default function ChatPage() {
               disabled={bulkDeleting || selectedConversationCount === 0}
               onClick={(event) => {
                 event.preventDefault();
-                deleteSelectedConversations();
+                void deleteSelectedConversations();
               }}
             >
               {bulkDeleting && <Loader2Icon data-icon="inline-start" className="animate-spin" />}

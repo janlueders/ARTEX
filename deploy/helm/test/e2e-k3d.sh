@@ -31,6 +31,7 @@ KUBECONFIG=$(mktemp)
 export KUBECONFIG
 created=0
 pf=
+pflog=
 log() { printf '\n==> %s\n' "$*"; }
 die() {
 	echo "FAIL: $*" >&2
@@ -41,17 +42,19 @@ cleanup() {
 	if [ "$created" = 1 ] && [ "${KEEP:-0}" != 1 ]; then
 		k3d cluster delete "$CLUSTER" >/dev/null 2>&1 || true
 	fi
-	rm -f "$KUBECONFIG"
+	rm -f "$KUBECONFIG" ${pflog:+"$pflog"}
 }
 trap cleanup EXIT
 
-if ! k3d cluster get "$CLUSTER" >/dev/null 2>&1; then
+# A failed lookup is not proof that the cluster is absent: never delete one this run did not create.
+clusters=$(k3d cluster list -o json) || die "k3d cluster list failed"
+if ! jq -e --arg c "$CLUSTER" 'any(.[]; .name == $c)' <<<"$clusters" >/dev/null; then
 	log "creating k3d cluster $CLUSTER"
-	created=1
 	# k3s enforces NetworkPolicy with its embedded controller.
 	k3d cluster create "$CLUSTER" --servers 1 --agents 0 --wait --timeout 180s \
 		--kubeconfig-update-default=false --kubeconfig-switch-context=false \
 		${K3S_IMAGE:+--image "$K3S_IMAGE"} --k3s-arg "--disable=traefik@server:0"
+	created=1
 fi
 k3d kubeconfig get "$CLUSTER" >"$KUBECONFIG"
 minor=$(kubectl version -o json | jq -r '.serverVersion.minor' | tr -dc 0-9)
@@ -71,9 +74,15 @@ k3d image import -c "$CLUSTER" artex:e2e artex-runner:e2e artex-worker:e2e artex
 
 log "installing the chart"
 kubectl create namespace "$NS" --dry-run=client -o yaml | kubectl apply -f -
-# The runner reads its token and PostgreSQL its password only at start: keep them.
-TOKEN=$(kubectl -n "$NS" get secret artex-secrets -o go-template='{{.data.ARTEX_RUNNER_TOKEN | base64decode}}' 2>/dev/null || true)
-if [ -z "$TOKEN" ]; then
+# The runner reads its token and PostgreSQL its password only at start: keep
+# them, and create them only when the Secret is absent.
+secret=$(kubectl -n "$NS" get secret artex-secrets --ignore-not-found -o json) || die "cannot read the Secret artex-secrets"
+if [ -n "$secret" ]; then
+	TOKEN=$(jq -r '.data.ARTEX_RUNNER_TOKEN // empty | @base64d' <<<"$secret")
+	if [ -z "$TOKEN" ] || ! jq -e '.data.POSTGRES_PASSWORD // empty' <<<"$secret" >/dev/null; then
+		die "the Secret artex-secrets lacks ARTEX_RUNNER_TOKEN or POSTGRES_PASSWORD"
+	fi
+else
 	TOKEN=$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')
 	# From a file descriptor, so no secret appears in a process list.
 	kubectl -n "$NS" create secret generic artex-secrets --dry-run=client -o yaml \
@@ -104,16 +113,32 @@ if [ "$created" = 0 ]; then # the images keep their tag: restart on the new ones
 fi
 
 log "one task through the runner"
-kubectl -n "$NS" port-forward "svc/$REL-runner" 18789:8789 >/dev/null &
+# kubectl binds a free local port and prints it: a fixed port could belong to
+# another listener while the port-forward itself has exited.
+pflog=$(mktemp)
+kubectl -n "$NS" port-forward --address 127.0.0.1 "svc/$REL-runner" :8789 >"$pflog" 2>&1 &
 pf=$!
-up=0
+pfalive() { kill -0 "$pf" 2>/dev/null || die "kubectl port-forward exited: $(cat "$pflog")"; }
+port=
+health=
+last=
 for _ in $(seq 30); do
-	if curl -s -o /dev/null http://127.0.0.1:18789/v1/health; then up=1 && break; fi
+	pfalive
+	[ -n "$port" ] || port=$(sed -n 's/^Forwarding from 127\.0\.0\.1:\([0-9][0-9]*\) -> .*/\1/p' "$pflog" | head -1)
+	# /v1/health needs the token: only this runner answers 200 with ok true.
+	# --noproxy: the token goes to this port and nowhere else.
+	if [ -n "$port" ] && health=$(curl -fsS -m 5 --noproxy '*' -H @- "http://127.0.0.1:$port/v1/health" <<<"Authorization: Bearer $TOKEN" 2>&1) &&
+		jq -e '.ok == true' <<<"$health" >/dev/null 2>&1; then
+		break
+	fi
+	last=$health
+	health=
 	sleep 1
 done
-[ "$up" = 1 ] || die "port-forward to the runner did not come up"
+[ -n "$health" ] || die "the runner's health check did not pass through the port-forward${port:+ on port $port}${last:+ (last: $last)}: $(cat "$pflog")"
 run() { # run <task> <json body>: prints the exec response
-	curl -fsS -H @- -H 'Content-Type: application/json' -d "$2" "http://127.0.0.1:18789/v1/tasks/$1/exec" \
+	pfalive
+	curl -fsS --noproxy '*' -H @- -H 'Content-Type: application/json' -d "$2" "http://127.0.0.1:$port/v1/tasks/$1/exec" \
 		<<<"Authorization: Bearer $TOKEN" || die "exec in task $1 failed"
 }
 out=$(run e2e-1 '{"argv":["id","-u"],"timeout_ms":30000,"scope_domains":["example.com"]}')
@@ -190,7 +215,8 @@ warn=$(jq -r '.[] | .metadata.name as $n | .status.typeChecking.expressionWarnin
 echo "type-checked by the API server: 4 of 4 policies, no warnings"
 
 log "deleting the task"
-curl -fsS -X DELETE -H @- "http://127.0.0.1:18789/v1/tasks/e2e-1" <<<"Authorization: Bearer $TOKEN" >/dev/null ||
+pfalive
+curl -fsS --noproxy '*' -X DELETE -H @- "http://127.0.0.1:$port/v1/tasks/e2e-1" <<<"Authorization: Bearer $TOKEN" >/dev/null ||
 	die "delete of the task failed"
 for _ in $(seq 60); do
 	left=$(kubectl -n "$NS" get pods,services,networkpolicies -l artex.managed_by=artex-runner -o name)

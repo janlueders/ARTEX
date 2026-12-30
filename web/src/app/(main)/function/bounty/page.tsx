@@ -166,7 +166,7 @@ export default function BountyProgramsPage() {
           </p>
         </div>
         <Button onClick={() => void discover()} disabled={busy || !configured}>
-          <Search className="mr-2 size-4" />
+          <Search className="me-2 size-4" />
           {t("Discover programs")}
         </Button>
       </header>
@@ -247,7 +247,7 @@ export default function BountyProgramsPage() {
             )}
           </p>
           <div className="grid gap-4 md:grid-cols-2 md:gap-0">
-            <section className="space-y-3 border-b pb-4 md:border-r md:border-b-0 md:pr-6 md:pb-0">
+            <section className="space-y-3 border-b pb-4 md:border-e md:border-b-0 md:pe-6 md:pb-0">
               <h2 className="font-medium">
                 HackerOne {credentials?.hackerone_configured && <Badge variant="secondary">{t("Configured")}</Badge>}
               </h2>
@@ -271,7 +271,7 @@ export default function BountyProgramsPage() {
                 />
               </div>
             </section>
-            <section className="space-y-3 pt-4 md:pt-0 md:pl-6">
+            <section className="space-y-3 pt-4 md:pt-0 md:ps-6">
               <h2 className="font-medium">
                 Bugcrowd {credentials?.bugcrowd_configured && <Badge variant="secondary">{t("Configured")}</Badge>}
               </h2>
@@ -371,7 +371,7 @@ export default function BountyProgramsPage() {
                 </div>
                 {!review && (
                   <Button variant="outline" onClick={() => void inspect(selected)} disabled={busy}>
-                    <RefreshCw className="mr-2 size-4" />
+                    <RefreshCw className="me-2 size-4" />
                     {t("Refresh current rules and scope")}
                   </Button>
                 )}
@@ -439,7 +439,7 @@ export default function BountyProgramsPage() {
                       <span>{t("I reviewed the current full program rules and scope on the official page.")}</span>
                     </label>
                     <Button onClick={() => void startResearch()} disabled={busy || !target || !policyReviewed}>
-                      <ShieldCheck className="mr-2 size-4" />
+                      <ShieldCheck className="me-2 size-4" />
                       {t("Approve and create research task")}
                     </Button>
                   </>

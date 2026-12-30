@@ -2,7 +2,6 @@
 
 import * as React from "react";
 
-import { useMutation, useQuery } from "@tanstack/react-query";
 import {
   CheckIcon,
   ChevronDown,
@@ -24,16 +23,16 @@ import {
   initialInterceptCardState,
   interceptCardReducer,
 } from "@/components/_state/intercept-card.reducer";
-import { ApprovalDetail } from "@/components/approval-records";
+import { ApprovalDetail, EgressOptIn } from "@/components/approval-records";
 import { Markdown } from "@/components/markdown";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { intlLocale, t } from "@/i18n";
 import { ApiError, api } from "@/lib/api";
+import { approvalTitle } from "@/lib/approval-presentation";
 import { reportsBashExit127 } from "@/lib/bash-exit-status";
 import { formatBytes } from "@/lib/format";
-import { queryKeys } from "@/lib/query/keys";
 import type { Activity } from "@/lib/types";
 
 // ---- per-agent lane color (planner + work#1/#2/#3 …) ---------------------------
@@ -161,19 +160,21 @@ function ActivityTime({ ts }: { ts: string }) {
 
 // toolInputText renders a tool_use input for display. For Bash it pulls the shell
 // command out of the raw input JSON ({"command":…,"description":…}) so the UI shows
-// the command itself instead of JSON; other tools fall back to the raw text.
+// the command itself instead of JSON, and for py_exec the code; other tools fall
+// back to the raw text.
 function toolInputText(tool: string, raw: string): string {
-  if (tool !== "Bash") return raw;
+  if (tool !== "Bash" && tool !== "py_exec") return raw;
+  const key = tool === "Bash" ? "command" : "code";
   // full input (expanded detail): parse and pull the command out.
   try {
     const o = JSON.parse(raw);
-    if (o && typeof o.command === "string") return o.command;
+    if (o && typeof o[key] === "string") return o[key];
   } catch {
     // collapsed-row summaries are truncated to ~200 chars by the backend, so the
     // JSON tail is cut off and JSON.parse fails — fall through and extract the
-    // "command" field by hand, tolerating the missing closing quote.
+    // field by hand, tolerating the missing closing quote.
   }
-  const m = raw.match(/"command"\s*:\s*"((?:\\.|[^"\\])*)/);
+  const m = raw.match(new RegExp(`"${key}"\\s*:\\s*"((?:\\\\.|[^"\\\\])*)`));
   if (m) {
     try {
       // re-wrap the captured body and parse to unescape \n, \", \\, etc.
@@ -203,7 +204,9 @@ function InterceptCard({ step, getDetail }: { step: Activity; getDetail: (seq: n
 
   const [state, dispatch] = React.useReducer(interceptCardReducer, initialInterceptCardState);
   const { detail, expanded } = state;
-  const { decided, retry } = state.approval;
+  const { pending, decided, statusError, retry } = state.approval;
+  const deciding = state.requests.decide.pending;
+  const [allowEgress, setAllowEgress] = React.useState(false);
   // Stable: ApprovalDetail reloads whenever onResolved changes.
   const onResolved = React.useCallback((decision: InterceptDecision) => dispatch({ type: "decided", decision }), []);
 
@@ -228,37 +231,43 @@ function InterceptCard({ step, getDetail }: { step: Activity; getDetail: (seq: n
     };
   }, [step.seq, getDetail]);
 
-  const approvalQuery = useQuery({
-    queryKey: queryKeys.interceptGetOne(pendingId ?? 0),
-    queryFn: () => api.interceptGetOne(pendingId ?? 0),
-    enabled: !!pendingId,
-  });
-  const pending = approvalQuery.isError ? null : (approvalQuery.data ?? null);
-  const statusError = approvalQuery.error ? approvalQuery.error.message || t("Failed to load approval details") : "";
+  // biome-ignore lint/correctness/useExhaustiveDependencies: Retry explicitly reloads the same approval after a failed request.
   React.useEffect(() => {
-    if (approvalQuery.data && approvalQuery.dataUpdatedAt)
-      dispatch({ type: "approvalLoaded", status: approvalQuery.data.status });
-  }, [approvalQuery.data, approvalQuery.dataUpdatedAt]);
+    if (!pendingId) return;
+    let live = true;
+    api
+      .interceptGetOne(pendingId)
+      .then((p) => {
+        if (live) dispatch({ type: "approvalLoaded", pending: p });
+      })
+      .catch((error) => {
+        if (live)
+          dispatch({
+            type: "approvalLoadFailed",
+            error: (error as Error).message || t("Failed to load approval details"),
+          });
+      });
+    return () => {
+      live = false;
+    };
+  }, [pendingId, retry]);
 
-  const decideRequest = useMutation({
-    mutationFn: (decision: "allowed" | "denied") => api.interceptDecide(pendingId ?? 0, decision),
-    onSuccess: (_r, decision) => {
+  async function decide(decision: "allowed" | "denied", egress?: boolean) {
+    if (step.inherited || !pendingId || deciding) return;
+    dispatch({ type: "request/started", key: "decide" });
+    try {
+      const grant = egress ?? allowEgress;
+      await api.interceptDecide(pendingId, decision, decision === "allowed" && grant);
       dispatch({ type: "decided", decision });
       toast.success(decision === "allowed" ? t("Execution allowed") : t("Execution denied"));
-    },
-    onError: (e) => {
-      toast.error(e.message);
+    } catch (e) {
+      toast.error((e as Error).message);
       // 409: the request was already decided, possibly by the system. Reload
       // it so the card shows that decision instead of the buttons.
       if (e instanceof ApiError && e.status === 409) dispatch({ type: "retryRequested" });
-      void approvalQuery.refetch();
-    },
-  });
-  const deciding = decideRequest.isPending;
-
-  async function decide(decision: "allowed" | "denied") {
-    if (step.inherited || !pendingId || deciding) return;
-    await decideRequest.mutateAsync(decision).catch(() => undefined);
+    } finally {
+      dispatch({ type: "request/finished", key: "decide" });
+    }
   }
 
   const inputStr = detail?.input ? JSON.stringify(detail.input).slice(0, 200) : null;
@@ -274,7 +283,7 @@ function InterceptCard({ step, getDetail }: { step: Activity; getDetail: (seq: n
           <ShieldAlertIcon className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-500" />
           <div className="min-w-0 space-y-0.5">
             <div className="flex items-center gap-1.5 font-medium">
-              <span className="text-amber-700 dark:text-amber-400">{t("Approval request")}</span>
+              <span className="text-amber-700 dark:text-amber-400">{t(approvalTitle(pending, toolName))}</span>
               <code className="rounded bg-amber-100 dark:bg-amber-900/50 px-1 font-mono text-amber-800 dark:text-amber-300">
                 {toolName}
               </code>
@@ -323,6 +332,16 @@ function InterceptCard({ step, getDetail }: { step: Activity; getDetail: (seq: n
           </div>
         )}
       </div>
+      {!step.inherited && !decided && pending?.decision_source === "target" && pending.task_id ? (
+        <div className="mt-2">
+          <EgressOptIn
+            checked={allowEgress}
+            disabled={deciding || !pendingId}
+            onCheckedChange={setAllowEgress}
+            lines={pending.reason ? [pending.reason] : []}
+          />
+        </div>
+      ) : null}
       {pendingId ? (
         <Collapsible
           open={expanded}
@@ -344,7 +363,9 @@ function InterceptCard({ step, getDetail }: { step: Activity; getDetail: (seq: n
               <ApprovalDetail
                 row={row}
                 busy={deciding}
-                decide={(_id, decision) => decide(decision)}
+                decide={(_id, decision, detailEgress) => decide(decision, detailEgress)}
+                allowEgress={allowEgress}
+                onAllowEgressChange={setAllowEgress}
                 revision={retry}
                 readOnly={Boolean(step.inherited)}
                 defaultExpanded
@@ -353,14 +374,7 @@ function InterceptCard({ step, getDetail }: { step: Activity; getDetail: (seq: n
             ) : statusError ? (
               <div className="flex flex-wrap items-center gap-2 p-3" role="alert">
                 <span>{statusError}</span>
-                <Button
-                  variant="outline"
-                  size="sm"
-                  onClick={() => {
-                    dispatch({ type: "retryRequested" });
-                    void approvalQuery.refetch();
-                  }}
-                >
+                <Button variant="outline" size="sm" onClick={() => dispatch({ type: "retryRequested" })}>
                   {t("Retry details")}
                 </Button>
               </div>
@@ -398,7 +412,7 @@ function ToolBlock({
   const { use, result } = group;
   const rawToolName = use?.tool || result?.tool || "";
   const toolName = rawToolName || "Tool";
-  const ToolIcon = toolName === "Bash" ? Terminal : Wrench;
+  const ToolIcon = toolName === "Bash" || toolName === "py_exec" ? Terminal : Wrench;
   const running = !result;
   const ok = !!result && !result.is_error;
   const statusTone = running
@@ -493,7 +507,11 @@ function ToolBlock({
       aria-label={focused ? t("Focused tool call #{seq}", { seq: use?.seq ?? "" }) : undefined}
       className={focused ? "rounded-lg border-2 border-primary bg-primary/5 p-3 text-xs" : "text-xs"}
     >
-      <button type="button" onClick={toggle} className="flex w-full items-start gap-2 py-1 text-left hover:bg-muted/40">
+      <button
+        type="button"
+        onClick={toggle}
+        className="flex w-full items-start gap-2 py-1 text-start hover:bg-muted/40"
+      >
         <span className="mt-0.5 text-muted-foreground">
           {open ? <ChevronDown className="size-3" /> : <ChevronRight className="size-3" />}
         </span>
@@ -501,15 +519,15 @@ function ToolBlock({
         {showWorker && <span className={chip(group.worker)}>{group.worker}</span>}
         <span className="shrink-0 font-medium text-sky-600 dark:text-sky-400">{rawToolName || t("Tool")}</span>
         {cmd && <span className="min-w-0 flex-1 truncate font-mono text-muted-foreground">{cmd}</span>}
-        <span className={"ml-auto shrink-0 font-medium " + statusTone}>{statusText}</span>
+        <span className={"ms-auto shrink-0 font-medium " + statusTone}>{statusText}</span>
       </button>
       {open && detail?.bashExit127 && (
-        <p className="ml-7 mb-1 text-muted-foreground" role="status">
+        <p className="ms-7 mb-1 text-muted-foreground" role="status">
           {t("Bash reported exit code 127. Check whether the command or its interpreter is available in this runtime.")}
         </p>
       )}
       {open && (
-        <pre className="ml-7 mb-1 max-h-72 overflow-auto whitespace-pre-wrap break-all rounded bg-muted/50 p-2 font-mono text-[11px] leading-relaxed">
+        <pre className="ms-7 mb-1 max-h-72 overflow-auto whitespace-pre-wrap break-all rounded bg-muted/50 p-2 font-mono text-[11px] leading-relaxed">
           {detail?.text ?? t("Loading…")}
         </pre>
       )}
@@ -566,7 +584,11 @@ function MessageBlock({
 
   return (
     <div className="text-xs">
-      <button type="button" onClick={toggle} className="flex w-full items-start gap-2 py-1 text-left hover:bg-muted/40">
+      <button
+        type="button"
+        onClick={toggle}
+        className="flex w-full items-start gap-2 py-1 text-start hover:bg-muted/40"
+      >
         <span className="mt-0.5 text-muted-foreground">
           {open ? <ChevronDown className="size-3" /> : <ChevronRight className="size-3" />}
         </span>
@@ -574,11 +596,11 @@ function MessageBlock({
         {showWorker && <span className={chip(group.worker)}>{group.worker}</span>}
         <span className={"min-w-0 flex-1 truncate " + tone}>
           {body}
-          {hasThinking && <span className="ml-1 text-[10px] text-muted-foreground">· {t("includes thinking")}</span>}
+          {hasThinking && <span className="ms-1 text-[10px] text-muted-foreground">· {t("includes thinking")}</span>}
         </span>
       </button>
       {open && (
-        <pre className="ml-7 mb-1 max-h-72 overflow-auto whitespace-pre-wrap break-all rounded bg-muted/50 p-2 font-mono text-[11px] leading-relaxed">
+        <pre className="ms-7 mb-1 max-h-72 overflow-auto whitespace-pre-wrap break-all rounded bg-muted/50 p-2 font-mono text-[11px] leading-relaxed">
           {detail ?? t("Loading…")}
         </pre>
       )}
@@ -673,7 +695,7 @@ function UserRow({
           </div>
         )}
         {text && (
-          <div className="min-w-0 max-w-full whitespace-pre-wrap rounded-lg rounded-tr-sm bg-primary px-3 py-1.5 text-sm text-primary-foreground [overflow-wrap:anywhere]">
+          <div className="min-w-0 max-w-full whitespace-pre-wrap rounded-lg rounded-se-sm bg-primary px-3 py-1.5 text-sm text-primary-foreground [overflow-wrap:anywhere]">
             {text}
           </div>
         )}
@@ -821,7 +843,7 @@ export function Transcript({
     >
       <ExecView activity={activity} taskId={taskId} chat={chat} fetchDetail={fetchDetail} focusedSeq={focusedSeq} />
       {live && (
-        <div className="flex items-center gap-2 pl-2 pt-1 text-xs text-muted-foreground">
+        <div className="flex items-center gap-2 ps-2 pt-1 text-xs text-muted-foreground">
           <span className="flex gap-1">
             <span className="size-1.5 animate-bounce rounded-full bg-blue-500 [animation-delay:-0.3s]" />
             <span className="size-1.5 animate-bounce rounded-full bg-blue-500 [animation-delay:-0.15s]" />

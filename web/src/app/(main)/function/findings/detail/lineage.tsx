@@ -3,6 +3,7 @@
 import { useQuery } from "@tanstack/react-query";
 
 import { ExplorationGraph } from "@/components/exploration-graph";
+import { ReadErrorNotice } from "@/components/read-error-notice";
 import { t } from "@/i18n";
 import { api } from "@/lib/api";
 import { queryKeys } from "@/lib/query/keys";
@@ -23,6 +24,14 @@ export function FindingLineageView({ findingId }: { findingId: string }) {
   const edges = lineageQuery.data?.edges ?? NO_EDGES;
   const loaded = !lineageQuery.isPending;
 
+  const readError = lineageQuery.isError && (
+    <div className="p-6">
+      <ReadErrorNotice error={lineageQuery.error} onRetry={() => void lineageQuery.refetch()} />
+    </div>
+  );
+
+  if (readError && nodes.length === 0) return readError;
+
   if (loaded && nodes.length === 0) {
     return (
       <p className="text-muted-foreground p-6 text-sm">
@@ -34,11 +43,14 @@ export function FindingLineageView({ findingId }: { findingId: string }) {
   }
 
   return (
-    <ExplorationGraph
-      nodes={nodes}
-      edges={edges}
-      className="h-[68vh]"
-      emptyHint={loaded ? t("No lineage") : t("Loading…")}
-    />
+    <>
+      {readError}
+      <ExplorationGraph
+        nodes={nodes}
+        edges={edges}
+        className="h-[68vh]"
+        emptyHint={loaded ? t("No lineage") : t("Loading…")}
+      />
+    </>
   );
 }

@@ -10,6 +10,7 @@ import {
   linkTrafficReducer,
   PAGE_SIZE,
 } from "@/components/_state/link-traffic-dialog.reducer";
+import { ReadErrorNotice } from "@/components/read-error-notice";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import {
@@ -25,6 +26,7 @@ import { Input } from "@/components/ui/input";
 import { t } from "@/i18n";
 import { api } from "@/lib/api";
 import { queryKeys } from "@/lib/query/keys";
+import { useLastData } from "@/lib/query/use-last-data";
 
 export function LinkTrafficDialog({
   trafficIds,
@@ -57,9 +59,11 @@ export function LinkTrafficDialog({
   });
   const busy = save.isPending;
   const { reset: resetSave } = save;
+  const saveStatus = React.useRef(save.status);
+  saveStatus.current = save.status;
   const [requested, setRequested] = React.useState<{ page: number; query: string }>();
   React.useEffect(() => {
-    resetSave();
+    if (saveStatus.current === "error") resetSave();
     const timer = setTimeout(() => setRequested({ page, query }), 250);
     return () => clearTimeout(timer);
   }, [query, page, resetSave]);
@@ -70,10 +74,12 @@ export function LinkTrafficDialog({
     enabled: requested !== undefined,
     placeholderData: keepPreviousData,
   });
-  const items = findings.data?.items ?? [];
-  const total = findings.data?.total ?? 0;
+  const shown = useLastData(findings.data);
+  const items = shown?.items ?? [];
+  const total = shown?.total ?? 0;
   const loading = findings.isFetching || requested?.page !== page || requested.query !== query;
-  const error = busy ? "" : save.error?.message || (!loading && findings.isError ? findings.error.message : "");
+  const readFailed = !loading && findings.isError;
+  const error = busy ? "" : save.error?.message || "";
   return (
     <Dialog
       open
@@ -107,11 +113,12 @@ export function LinkTrafficDialog({
           </Alert>
         ) : null}
         <div className="flex max-h-[40vh] flex-col gap-2 overflow-auto" aria-busy={loading}>
+          {readFailed && <ReadErrorNotice error={findings.error} onRetry={() => void findings.refetch()} />}
           {items.map((f) => (
             <Button
               key={f.finding_id ?? f.id}
               variant={selected?.finding_id === f.finding_id ? "secondary" : "outline"}
-              className="h-auto justify-start p-3 text-left whitespace-normal"
+              className="h-auto justify-start p-3 text-start whitespace-normal"
               aria-pressed={selected?.finding_id === f.finding_id}
               disabled={busy || !f.finding_id || f.inherited}
               onClick={() => dispatch({ type: "findingSelected", finding: f })}
@@ -124,7 +131,7 @@ export function LinkTrafficDialog({
               </span>
             </Button>
           ))}
-          {!items.length ? (
+          {!items.length && !readFailed ? (
             <p className="py-6 text-center text-sm text-muted-foreground">
               {loading ? t("Loading…") : t("No matching vulnerabilities; register one first")}
             </p>

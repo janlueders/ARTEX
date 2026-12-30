@@ -4,14 +4,14 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 
 import { HttpCodeBlock } from "@/components/http-code-block";
-import { Alert, AlertDescription } from "@/components/ui/alert";
+import { ReadErrorNotice } from "@/components/read-error-notice";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { intlLocale, t } from "@/i18n";
 import { api } from "@/lib/api";
-import { writeQueryData } from "@/lib/query/client";
+import { OPENED_RECORD, writeQueryData } from "@/lib/query/client";
 import { queryKeys } from "@/lib/query/keys";
 import type { FindingTrafficDetail } from "@/lib/types";
 
@@ -32,20 +32,23 @@ export function TrafficEvidenceViewer({
     queryFn: () => api.findingTrafficDetail(findingId, bindingId as string, contextTask),
     enabled: bindingId !== null,
     placeholderData: (previous) => (bindingId ? undefined : previous),
+    gcTime: 0,
+    ...OPENED_RECORD,
   });
   const detail = detailQuery.data ?? null;
-  const error = detailQuery.isError && !detailQuery.isFetching ? detailQuery.error.message : "";
+  const readFailed = detailQuery.isError && !detailQuery.isFetching;
 
   const more = useMutation({
     mutationFn: ({ binding, side, offset }: { binding: string; side: "request" | "response"; offset: number }) =>
       api.findingTrafficBody(findingId, binding, side, offset, contextTask),
-    onSuccess: (next, { binding, side }) =>
+    onSuccess: (next, { binding, side, offset }) =>
       void writeQueryData<FindingTrafficDetail>(
         queryClient,
         queryKeys.findingTrafficDetail(findingId, binding, contextTask),
         (current) =>
-          current ? { ...current, [side]: { ...next, content: current[side].content + next.content } } : current,
-        { restart: false },
+          current && current[side].next_offset === offset
+            ? { ...current, [side]: { ...next, content: current[side].content + next.content } }
+            : current,
       ),
     onError: (e) => toast.error(e.message),
   });
@@ -65,11 +68,8 @@ export function TrafficEvidenceViewer({
             {detail?.binding.snapshot.url ?? t("View the request and response saved at binding time")}
           </DialogDescription>
         </DialogHeader>
-        {error ? (
-          <Alert variant="destructive">
-            <AlertDescription>{error}</AlertDescription>
-          </Alert>
-        ) : detail ? (
+        {readFailed && <ReadErrorNotice error={detailQuery.error} onRetry={() => void detailQuery.refetch()} />}
+        {detail ? (
           <>
             {detail.binding.snapshot.rewritten ? (
               <p className="text-xs text-amber-600 dark:text-amber-400">
@@ -111,7 +111,7 @@ export function TrafficEvidenceViewer({
                     <Button
                       variant="outline"
                       size="sm"
-                      disabled={busy}
+                      disabled={busy || detailQuery.isFetching}
                       onClick={() =>
                         more.mutate({ binding: detail.binding.id, side, offset: detail[side].next_offset })
                       }
@@ -124,7 +124,7 @@ export function TrafficEvidenceViewer({
             </Tabs>
           </>
         ) : (
-          <Skeleton className="h-56 w-full" />
+          !readFailed && <Skeleton className="h-56 w-full" />
         )}
       </DialogContent>
     </Dialog>
@@ -137,9 +137,11 @@ export function CapturedTrafficViewer({ id, onClose }: { id: string | null; onCl
     queryFn: () => api.trafficExchange(id as string),
     enabled: id !== null,
     placeholderData: (previous) => (id ? undefined : previous),
+    gcTime: 0,
+    ...OPENED_RECORD,
   });
   const detail = detailQuery.data ?? null;
-  const error = detailQuery.isError && !detailQuery.isFetching ? detailQuery.error.message : "";
+  const readFailed = detailQuery.isError && !detailQuery.isFetching;
   return (
     <Dialog
       open={id !== null}
@@ -154,11 +156,8 @@ export function CapturedTrafficViewer({ id, onClose }: { id: string | null; onCl
             {t("Traffic ID: {id}. The full body is saved when binding.", { id: id ?? "" })}
           </DialogDescription>
         </DialogHeader>
-        {error ? (
-          <Alert variant="destructive">
-            <AlertDescription>{error}</AlertDescription>
-          </Alert>
-        ) : detail ? (
+        {readFailed && <ReadErrorNotice error={detailQuery.error} onRetry={() => void detailQuery.refetch()} />}
+        {detail ? (
           <Tabs defaultValue="request">
             <TabsList>
               <TabsTrigger value="request">{t("Request")}</TabsTrigger>
@@ -172,7 +171,7 @@ export function CapturedTrafficViewer({ id, onClose }: { id: string | null; onCl
             </TabsContent>
           </Tabs>
         ) : (
-          <Skeleton className="h-56 w-full" />
+          !readFailed && <Skeleton className="h-56 w-full" />
         )}
       </DialogContent>
     </Dialog>

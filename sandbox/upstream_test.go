@@ -3,1149 +3,1192 @@ package sandbox
 import (
 	"bufio"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
-	"net/textproto"
 	"net/url"
 	"os"
-	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	"gopkg.in/yaml.v3"
 )
 
-// --- ParseUpstreamProxy -----------------------------------------------------
+const (
+	upstreamUser = "op@example"
+	upstreamPass = "s3cr3t/pass:word"
+)
 
-func TestParseUpstreamProxy(t *testing.T) {
-	tests := []struct {
-		name         string
-		raw          string
-		wantNil      bool
-		wantErr      bool
-		want         string // expected UpstreamLabel, "" = don't check
-		wantNoSecret string // for wantErr: error text must not contain this
-	}{
-		{name: "empty is direct", raw: "", wantNil: true},
-		{name: "blank is direct", raw: "   ", wantNil: true},
-		{name: "http no auth", raw: "http://proxy.corp:3128", want: "http://proxy.corp:3128"},
-		{name: "http default port", raw: "http://proxy.corp", want: "http://proxy.corp:80"},
-		{name: "https default port", raw: "https://proxy.corp", want: "https://proxy.corp:443"},
-		{name: "socks5 default port", raw: "socks5://proxy.corp", want: "socks5://proxy.corp:1080"},
-		{name: "credentials stripped from label", raw: "http://usr:p%40ss@proxy.corp:3128", want: "http://proxy.corp:3128"},
-		{name: "surrounding space trimmed", raw: "  http://proxy.corp:3128 ", want: "http://proxy.corp:3128"},
-		{name: "missing scheme", raw: "proxy.corp:3128", wantErr: true},
-		{name: "unknown scheme", raw: "socks4://proxy.corp:1080", wantErr: true},
-		{name: "no host", raw: "http://", wantErr: true},
-		// Shapes Settings can legally persist must PARSE; they fail per-dial
-		// in the handshake (see TestUpstreamSocks5BadCredentialShape), never
-		// by crash-looping the task's egress proxy.
-		{name: "https with IP literal parses", raw: "https://10.0.0.1:3128", want: "https://10.0.0.1:3128"},
-		{name: "https with hostname ok", raw: "https://proxy.corp:8443", want: "https://proxy.corp:8443"},
-		{name: "empty username with password parses", raw: "http://:pw@proxy.corp:3128", want: "http://proxy.corp:3128"},
-		{name: "username too long parses", raw: "http://" + strings.Repeat("u", 256) + "@pw@x@proxy.corp:3128"},
-		{name: "password too long parses", raw: "http://u:" + strings.Repeat("p", 256) + "@proxy.corp:3128"},
-		// Parse-failure text reaches log.Fatalf in the egress container, so the
-		// raw URL (password included) must never be part of the error.
-		{name: "parse failure hides password", raw: "http://usr:sup3rs3cr3t@exa mple.com:3128", wantErr: true, wantNoSecret: "sup3rs3cr3t"},
-		{name: "missing host hides password", raw: "http://usr:sup3rs3cr3t@", wantErr: true, wantNoSecret: "sup3rs3cr3t"},
-		{name: "missing scheme hides password", raw: "usr:sup3rs3cr3t@proxy.internal:3128", wantErr: true, wantNoSecret: "sup3rs3cr3t"},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			u, err := ParseUpstreamProxy(tt.raw)
-			switch {
-			case tt.wantNil:
-				if err != nil || u != nil {
-					t.Fatalf("want nil,nil got %v,%v", u, err)
-				}
-			case tt.wantErr:
-				if err == nil {
-					t.Fatalf("want error, got %v", u)
-				}
-				if tt.wantNoSecret != "" && strings.Contains(err.Error(), tt.wantNoSecret) {
-					t.Fatalf("error text leaks credential %q: %v", tt.wantNoSecret, err)
-				}
-			default:
-				if err != nil {
-					t.Fatalf("parse %q: %v", tt.raw, err)
-				}
-				if tt.want != "" && UpstreamLabel(u) != tt.want {
-					t.Fatalf("label = %q, want %q", UpstreamLabel(u), tt.want)
-				}
-			}
-		})
-	}
+// operatorProxy is a proxy as an operator runs it, HTTP CONNECT or SOCKS5, on
+// loopback. It notes the connections it gets and the targets it is asked for.
+type operatorProxy struct {
+	scheme string
+	auth   bool
+	bound  string // SOCKS5 bound address: type, address, port
+	addr   netip.AddrPort
+
+	mu      sync.Mutex
+	conns   int
+	targets []string
 }
 
-// --- fake upstream transports -----------------------------------------------
-
-func mustListener(t *testing.T) (net.Listener, string) {
+// serveProxy accepts connections on loopback for handle until the test ends.
+func serveProxy(t *testing.T, handle func(net.Conn)) netip.AddrPort {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = ln.Close() })
-	return ln, ln.Addr().String()
-}
-
-func upstreamFrom(t *testing.T, raw string) *url.URL {
-	t.Helper()
-	u, err := ParseUpstreamProxy(raw)
-	if err != nil {
-		t.Fatalf("parse %q: %v", raw, err)
-	}
-	if u == nil {
-		t.Fatalf("parse %q: want non-nil", raw)
-	}
-	return u
-}
-
-// httpProxyRequest is a minimal proxied-request parse for the fake corporate
-// server (request line + headers; CONNECT carries no body).
-type httpProxyRequest struct {
-	method    string
-	authority string
-	header    textproto.MIMEHeader
-}
-
-func httpReadRequest(br *bufio.Reader) (*httpProxyRequest, error) {
-	tp := textproto.NewReader(br)
-	line, err := tp.ReadLine()
-	if err != nil {
-		return nil, err
-	}
-	parts := strings.SplitN(line, " ", 3)
-	if len(parts) < 2 {
-		return nil, fmt.Errorf("bogus request line %q", line)
-	}
-	hdr, err := tp.ReadMIMEHeader()
-	if err != nil {
-		return nil, err
-	}
-	return &httpProxyRequest{method: parts[0], authority: parts[1], header: hdr}, nil
-}
-
-func testResolver() func(context.Context, string) ([]netip.Addr, error) {
-	return func(_ context.Context, host string) ([]netip.Addr, error) {
-		switch host {
-		case "api.example":
-			return []netip.Addr{netip.MustParseAddr("93.184.216.34")}, nil
-		case "blocked.example":
-			return []netip.Addr{netip.MustParseAddr("93.184.216.35")}, nil
-		}
-		return nil, fmt.Errorf("unexpected lookup %q", host)
-	}
-}
-
-func newPolicyWithUpstream(t *testing.T, raw string, logger *EgressLogger) *EgressPolicy {
-	t.Helper()
-	p, err := NewEgressPolicy("up-test", []string{"api.example"}, nil, logger)
-	if err != nil {
-		t.Fatal(err)
-	}
-	p.Resolver = testResolver()
-	if raw != "" {
-		p.Upstream = upstreamFrom(t, raw)
-	}
-	return p
-}
-
-func newTempLogger(t *testing.T) (*EgressLogger, *string) {
-	t.Helper()
-	path := filepath.Join(t.TempDir(), "egress.jsonl")
-	lg := NewEgressLogger("up-test", path, io.Discard)
-	t.Cleanup(lg.Close)
-	return lg, &path
-}
-
-func readAuditLines(t *testing.T, path string) []map[string]any {
-	t.Helper()
-	b, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var out []map[string]any
-	for _, line := range strings.Split(strings.TrimSpace(string(b)), "\n") {
-		if line == "" {
-			continue
-		}
-		var m map[string]any
-		if err := json.Unmarshal([]byte(line), &m); err != nil {
-			t.Fatalf("bad audit line %q: %v", line, err)
-		}
-		out = append(out, m)
-	}
-	return out
-}
-
-// dialAllowed performs the full client dance against the returned conn: for
-// an HTTP CONNECT upstream the conn IS the tunnel, so the first write must
-// arrive verbatim and the echo must come back.
-func tunnelRoundTrip(t *testing.T, conn net.Conn) {
-	t.Helper()
-	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
-	if _, err := conn.Write([]byte("PING")); err != nil {
-		t.Fatalf("tunnel write: %v", err)
-	}
-	buf := make([]byte, 4)
-	if _, err := io.ReadFull(conn, buf); err != nil {
-		t.Fatalf("tunnel read: %v", err)
-	}
-	if string(buf) != "PING" {
-		t.Fatalf("tunnel echo = %q, want PING", buf)
-	}
-}
-
-// --- HTTP CONNECT upstream ----------------------------------------------------
-
-func TestUpstreamHTTPConnect(t *testing.T) {
-	ln, addr := mustListener(t)
-	wantAuth := "Basic " + base64.StdEncoding.EncodeToString([]byte("usr:pw"))
-	go func() {
-		c, err := ln.Accept()
-		if err != nil {
-			return
-		}
-		defer c.Close()
-		br := bufio.NewReader(c)
-		req, err := httpReadRequest(br)
-		if err != nil {
-			return
-		}
-		// The proxy must CONNECT to the PINNED literal, never re-resolve the
-		// name (the pin is the decision; upstream transport must not drift).
-		if req.method != "CONNECT" || req.authority != "93.184.216.34:443" {
-			c.Write([]byte("HTTP/1.1 400 bogus\r\n\r\n"))
-			return
-		}
-		if req.header.Get("Proxy-Authorization") != wantAuth {
-			c.Write([]byte("HTTP/1.1 407 nope\r\n\r\n"))
-			return
-		}
-		c.Write([]byte("HTTP/1.1 200 Connection established\r\n\r\n"))
-		_, _ = io.Copy(c, br)
-	}()
-
-	lg, _ := newTempLogger(t)
-	p := newPolicyWithUpstream(t, "http://usr:pw@"+addr, lg)
-	conn, ip, err := p.DialPinned(context.Background(), "api.example", 443, "https")
-	if err != nil {
-		t.Fatalf("DialPinned: %v", err)
-	}
-	if ip.String() != "93.184.216.34" {
-		t.Fatalf("pinned ip = %s", ip)
-	}
-	tunnelRoundTrip(t, conn)
-	_ = conn.Close()
-	// The allow/bytes line belongs to the relay handler, asserted end-to-end
-	// in TestProxyConnectAuditCarriesUpstream; DialPinned alone only audits
-	// deny/error rows.
-}
-
-// TestProxyPlainHTTPCarriesUpstream covers the plain-HTTP path with an
-// upstream: unlike CONNECT, plain HTTP carries target semantics THROUGH the
-// upstream (absolute URI + Host header must stay the hostname for virtual
-// hosting), so only the tunnel is pinned while the forwarded request names
-// the host. The audit line must still record host, pinned IP and upstream.
-func TestProxyPlainHTTPCarriesUpstream(t *testing.T) {
-	ln, addr := mustListener(t)
-	go func() {
-		c, err := ln.Accept()
-		if err != nil {
-			return
-		}
-		defer c.Close()
-		br := bufio.NewReader(c)
-	CONNECTPHASE:
-		for {
-			line, err := br.ReadString('\n')
-			if err != nil {
-				return
-			}
-			if line == "\r\n" {
-				break CONNECTPHASE
-			}
-			if strings.HasPrefix(line, "CONNECT ") && !strings.Contains(line, "93.184.216.34:80") {
-				c.Write([]byte("HTTP/1.1 403 unexpected authority\r\n\r\n"))
-				return
-			}
-		}
-		c.Write([]byte("HTTP/1.1 200 Connection established\r\n\r\n"))
-		req, err := httpReadRequest(br)
-		if err != nil {
-			return
-		}
-		// Past the tunnel the far end is the ORIGIN: the forwarded request
-		// must be origin-form ("/x") with the Host header carrying the
-		// ORIGINAL name — proving the pin applies to the tunnel, not HTTP
-		// semantics.
-		if req.method != "GET" || req.authority != "/x" || req.header.Get("Host") != "api.example" {
-			c.Write([]byte("HTTP/1.1 400 unexpected proxied request\r\n\r\n"))
-			return
-		}
-		c.Write([]byte("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello"))
-	}()
-	lg, path := newTempLogger(t)
-	p := newPolicyWithUpstream(t, "http://"+addr, lg)
-	ts := httptest.NewServer(NewEgressProxy(p))
-	defer ts.Close()
-
-	client := &http.Client{Transport: &http.Transport{
-		Proxy: func(*http.Request) (*url.URL, error) {
-			u, _ := url.Parse(ts.URL)
-			return u, nil
-		},
-	}}
-	resp, err := client.Get("http://api.example/x")
-	if err != nil {
-		t.Fatal(err)
-	}
-	body, _ := io.ReadAll(resp.Body)
-	resp.Body.Close()
-	if string(body) != "hello" {
-		t.Fatalf("body = %q", body)
-	}
-	lines := readAuditLines(t, *path)
-	if len(lines) != 1 {
-		t.Fatalf("audit lines = %d, want 1", len(lines))
-	}
-	m := lines[0]
-	if m["decision"] != "allow" || m["protocol"] != "http" || m["upstream"] != "http://"+addr || m["resolved_ip"] != "93.184.216.34" {
-		t.Fatalf("audit = %v", m)
-	}
-}
-
-// TestProxyPlainHTTPUpstreamOriginForms pins review blocker 3: past the
-// tunnel the peer is the origin, so the forwarded request line must be
-// origin-form for the empty path ("/") and must preserve the query verbatim.
-func TestProxyPlainHTTPUpstreamOriginForms(t *testing.T) {
-	tests := []struct {
-		name string
-		get  string
-		want string // request-line target the mock origin must see
-	}{
-		{name: "empty path becomes slash", get: "http://api.example", want: "/"},
-		{name: "query preserved", get: "http://api.example/x?a=b+c&d=1", want: "/x?a=b+c&d=1"},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			ln, addr := mustListener(t)
-			seen := make(chan string, 1)
-			go func() {
-				c, err := ln.Accept()
-				if err != nil {
-					return
-				}
-				defer c.Close()
-				br := bufio.NewReader(c)
-			CONNECTPHASE:
-				for {
-					line, err := br.ReadString('\n')
-					if err != nil {
-						return
-					}
-					if line == "\r\n" {
-						break CONNECTPHASE
-					}
-				}
-				c.Write([]byte("HTTP/1.1 200 Connection established\r\n\r\n"))
-				req, err := httpReadRequest(br)
-				if err != nil {
-					return
-				}
-				seen <- req.authority
-				c.Write([]byte("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"))
-			}()
-			lg, _ := newTempLogger(t)
-			p := newPolicyWithUpstream(t, "http://"+addr, lg)
-			ts := httptest.NewServer(NewEgressProxy(p))
-			defer ts.Close()
-			client := &http.Client{Transport: &http.Transport{
-				Proxy: func(*http.Request) (*url.URL, error) { return url.Parse(ts.URL) },
-			}}
-			resp, err := client.Get(tt.get)
-			if err != nil {
-				t.Fatal(err)
-			}
-			resp.Body.Close()
-			select {
-			case got := <-seen:
-				if got != tt.want {
-					t.Fatalf("origin saw request target %q, want %q", got, tt.want)
-				}
-			case <-time.After(5 * time.Second):
-				t.Fatal("mock origin never saw a forwarded request")
-			}
-		})
-	}
-}
-
-// TestUpstreamCONNECTHeaderFlood pins review blocker 4: an upstream that
-// answers CONNECT with a 200 status line and then an endless flood with no
-// line ending must fail the dial under a bounded header budget, promptly and
-// without buffering unboundedly. The 3s dial context is longer than the
-// budget check needs and far shorter than an unbounded read's deadline.
-func TestUpstreamCONNECTHeaderFlood(t *testing.T) {
-	ln, addr := mustListener(t)
-	go func() {
-		c, err := ln.Accept()
-		if err != nil {
-			return
-		}
-		defer c.Close()
-		if _, err := httpReadRequest(bufio.NewReader(c)); err != nil {
-			return
-		}
-		c.Write([]byte("HTTP/1.1 200 OK\r\n"))
-		c.Write([]byte(strings.Repeat("X", 64*1024))) // no CRLF, ever
-		time.Sleep(6 * time.Second)                   // keep the flood stream open
-	}()
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	start := time.Now()
-	p := newPolicyWithUpstream(t, "http://"+addr, nil)
-	_, _, err := p.DialPinned(ctx, "api.example", 443, "https")
-	elapsed := time.Since(start)
-	if err == nil {
-		t.Fatal("want bounded header error, got nil")
-	}
-	if elapsed > 2*time.Second {
-		t.Fatalf("header budget did not fail the dial promptly (%v): %v", elapsed, err)
-	}
-}
-
-// TestUpstreamSocks5TruncatedBND pins review blocker 4: a server that stops
-// mid BOUND.ADDR must surface the truncated read as a dial error, not hand
-// back a stream with a hole in it.
-func TestUpstreamSocks5TruncatedBND(t *testing.T) {
-	ln, addr := mustListener(t)
-	go func() {
-		c, err := ln.Accept()
-		if err != nil {
-			return
-		}
-		defer c.Close()
-		br := bufio.NewReader(c)
-		h := make([]byte, 3) // VER NMETHODS METHOD
-		if _, err := io.ReadFull(br, h); err != nil {
-			return
-		}
-		c.Write([]byte{0x05, 0x00})
-		r := make([]byte, 10) // CONNECT IPv4 form: VER CMD RSV ATYP + 4 + 2
-		if _, err := io.ReadFull(br, r); err != nil {
-			return
-		}
-		c.Write([]byte{0x05, 0x00, 0x00, 0x01, 1, 2, 3}) // BND.IPv4: 3 of 6 bytes
-	}()
-	p := newPolicyWithUpstream(t, "socks5://"+addr, nil)
-	_, _, err := p.DialPinned(context.Background(), "api.example", 8080, "http")
-	if err == nil || !strings.Contains(err.Error(), "bound address") {
-		t.Fatalf("want truncated BND error, got %v", err)
-	}
-}
-
-// TestProxyConnectAuditCarriesUpstream drives the real CONNECT handler over a
-// tunnel-carrying upstream and asserts the audit line: decision=allow,
-// protocol=https-connect, upstream label present and credential-free, and the
-// scope fields still name the ORIGINAL host and pinned IP.
-func TestProxyConnectAuditCarriesUpstream(t *testing.T) {
-	ln, addr := mustListener(t)
-	go func() {
-		c, err := ln.Accept()
-		if err != nil {
-			return
-		}
-		defer c.Close()
-		br := bufio.NewReader(c)
-		if _, err := httpReadRequest(br); err != nil {
-			return
-		}
-		c.Write([]byte("HTTP/1.1 200 Connection established\r\n\r\n"))
-		_, _ = io.Copy(c, br)
-	}()
-	lg, path := newTempLogger(t)
-	p := newPolicyWithUpstream(t, "http://usr:pw@"+addr, lg)
-	ts := httptest.NewServer(NewEgressProxy(p))
-	defer ts.Close()
-
-	cc, err := net.Dial("tcp", strings.TrimPrefix(ts.URL, "http://"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = cc.SetDeadline(time.Now().Add(5 * time.Second))
-	if _, err := io.WriteString(cc, "CONNECT api.example:443 HTTP/1.1\r\nHost: api.example:443\r\n\r\n"); err != nil {
-		t.Fatal(err)
-	}
-	br := bufio.NewReader(cc)
-	status, err := br.ReadString('\n')
-	if err != nil || !strings.Contains(status, " 200 ") {
-		t.Fatalf("CONNECT status = %q, %v", status, err)
-	}
-	for {
-		l, err := br.ReadString('\n')
-		if err != nil || l == "\r\n" || l == "\n" {
-			break
-		}
-	}
-	if _, err := cc.Write([]byte("PING")); err != nil {
-		t.Fatal(err)
-	}
-	pong := make([]byte, 4)
-	if _, err := io.ReadFull(br, pong); err != nil || string(pong) != "PING" {
-		t.Fatalf("echo = %q, %v", pong, err)
-	}
-	cc.Close()
-
-	var lines []map[string]any
-	for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline); {
-		lines = readAuditLines(t, *path)
-		if len(lines) >= 1 {
-			break
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
-	if len(lines) != 1 {
-		t.Fatalf("audit lines = %d, want 1", len(lines))
-	}
-	m := lines[0]
-	if m["decision"] != "allow" || m["upstream"] != "http://"+addr || m["protocol"] != "https-connect" {
-		t.Fatalf("audit = %v", m)
-	}
-	if m["host"] != "api.example" || m["resolved_ip"] != "93.184.216.34" {
-		t.Fatalf("audit scope fields wrong: %v", m)
-	}
-	if _, leaked := m["upstream"].(string); leaked && strings.Contains(m["upstream"].(string), "usr") {
-		t.Fatalf("credentials leaked into audit: %v", m["upstream"])
-	}
-}
-
-func TestUpstreamHTTPConnectAuthFailure(t *testing.T) {
-	ln, addr := mustListener(t)
-	go func() {
-		c, err := ln.Accept()
-		if err != nil {
-			return
-		}
-		defer c.Close()
-		if _, err := httpReadRequest(bufio.NewReader(c)); err != nil {
-			return
-		}
-		c.Write([]byte("HTTP/1.1 407 Proxy Authentication Required\r\n\r\n"))
-	}()
-	p := newPolicyWithUpstream(t, "http://bad:creds@"+addr, nil)
-	_, _, err := p.DialPinned(context.Background(), "api.example", 443, "https")
-	if err == nil || !strings.Contains(err.Error(), "407") {
-		t.Fatalf("want 407 error, got %v", err)
-	}
-}
-
-// TestUpstreamHTTPPreervedFirstBytes proves no tunnel bytes are lost when the
-// proxy sends data immediately after the 200 response (the bufio.Reader the
-// handshake used may have pulled them already).
-func TestUpstreamHTTPPreservedFirstBytes(t *testing.T) {
-	ln, addr := mustListener(t)
-	go func() {
-		c, err := ln.Accept()
-		if err != nil {
-			return
-		}
-		defer c.Close()
-		br := bufio.NewReader(c)
-		if _, err := httpReadRequest(br); err != nil {
-			return
-		}
-		// 200 framing plus tunnel bytes in one burst: the "\r\n\r\n" ends the
-		// handshake and "AB" belongs to the tunnel. A single Write makes it
-		// likely the handshake reader buffers "AB" too.
-		c.Write([]byte("HTTP/1.1 200 Connection established\r\n\r\nAB"))
-		_, _ = io.Copy(c, br)
-	}()
-	p := newPolicyWithUpstream(t, "http://"+addr, nil)
-	conn, _, err := p.DialPinned(context.Background(), "api.example", 443, "https")
-	if err != nil {
-		t.Fatalf("DialPinned: %v", err)
-	}
-	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
-	pre := make([]byte, 2)
-	if _, err := io.ReadFull(conn, pre); err != nil || string(pre) != "AB" {
-		t.Fatalf("first tunnel bytes = %q, %v; want AB", pre, err)
-	}
-	if _, err := conn.Write([]byte("PING")); err != nil {
-		t.Fatal(err)
-	}
-	rest := make([]byte, 4)
-	if _, err := io.ReadFull(conn, rest); err != nil || string(rest) != "PING" {
-		t.Fatalf("echo = %q, %v", rest, err)
-	}
-}
-
-// --- SOCKS5 upstream ----------------------------------------------------------
-
-type socksReq struct {
-	greetNMethods byte
-	methods       []byte
-	atyp          byte
-	hostport      string
-	user, pass    string // only when method 0x02 negotiated
-}
-
-// fakeSocks5 negotiates per wants (nil = accept anything), then echoes.
-func fakeSocks5(t *testing.T, method byte, cred [2]string) (net.Listener, string, func() *socksReq) {
-	t.Helper()
-	ln, addr := mustListener(t)
-	got := &socksReq{}
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		c, err := ln.Accept()
-		if err != nil {
-			return
-		}
-		defer c.Close()
-		_ = c.SetDeadline(time.Now().Add(5 * time.Second))
-		br := bufio.NewReader(c)
-		h := make([]byte, 2)
-		if _, err := io.ReadFull(br, h); err != nil || h[0] != 0x05 {
-			return
-		}
-		got.greetNMethods = h[1]
-		got.methods = make([]byte, h[1])
-		if _, err := io.ReadFull(br, got.methods); err != nil {
-			return
-		}
-		if method == 0x02 {
-			c.Write([]byte{0x05, 0x02})
-			a := make([]byte, 2)
-			if _, err := io.ReadFull(br, a); err != nil || a[0] != 0x01 {
-				return
-			}
-			ul := int(a[1])
-			ub := make([]byte, ul)
-			if _, err := io.ReadFull(br, ub); err != nil {
-				return
-			}
-			pb := make([]byte, 1)
-			if _, err := io.ReadFull(br, pb); err != nil {
-				return
-			}
-			pwb := make([]byte, int(pb[0]))
-			if _, err := io.ReadFull(br, pwb); err != nil {
-				return
-			}
-			got.user, got.pass = string(ub), string(pwb)
-			if got.user != cred[0] || got.pass != cred[1] {
-				c.Write([]byte{0x01, 0x01})
-				return
-			}
-			c.Write([]byte{0x01, 0x00})
-		} else {
-			c.Write([]byte{0x05, method})
-		}
-		// CONNECT request: VER CMD RSV ATYP (4 fixed bytes, then payload)
-		r := make([]byte, 4)
-		if _, err := io.ReadFull(br, r); err != nil || r[0] != 0x05 || r[1] != 0x01 {
-			return
-		}
-		got.atyp = r[3]
-		switch r[3] {
-		case 0x01:
-			ib := make([]byte, 6) // 4-byte IP + 2-byte port
-			io.ReadFull(br, ib)
-			got.hostport = net.JoinHostPort(netip.AddrFrom4([4]byte{ib[0], ib[1], ib[2], ib[3]}).String(), fmt.Sprint(int(ib[4])<<8|int(ib[5])))
-		case 0x03:
-			hl := make([]byte, 1)
-			io.ReadFull(br, hl)
-			hb := make([]byte, int(hl[0])+2)
-			io.ReadFull(br, hb)
-			got.hostport = string(hb[:len(hb)-2])
-		case 0x04:
-			ib := make([]byte, 18)
-			io.ReadFull(br, ib)
-			got.hostport = fmt.Sprint(netip.AddrFrom16([16]byte(ib[:16])))
-		}
-		// Bound address reply: ATYP domain "proxy.local" + port 9 (exercises
-		// the bound-address drain on our side, not just the 7-byte trivial).
-		c.Write([]byte{0x05, 0x00, 0x00, 0x03, 0x0B, 'p', 'r', 'o', 'x', 'y', '.', 'l', 'o', 'c', 'a', 'l', 0x00, 0x09})
-		_, _ = io.Copy(c, br)
-	}()
-	return ln, addr, func() *socksReq { <-done; return got }
-}
-
-func TestUpstreamSocks5NoAuth(t *testing.T) {
-	_, addr, wait := fakeSocks5(t, 0x00, [2]string{})
-	p := newPolicyWithUpstream(t, "socks5://"+addr, nil)
-	conn, _, err := p.DialPinned(context.Background(), "api.example", 8080, "http")
-	if err != nil {
-		t.Fatalf("DialPinned: %v", err)
-	}
-	tunnelRoundTrip(t, conn)
-	conn.Close()
-	got := wait()
-	if got.greetNMethods != 1 || got.methods[0] != 0x00 {
-		t.Fatalf("greeting = %v %v", got.greetNMethods, got.methods)
-	}
-	if got.atyp != 0x01 || got.hostport != "93.184.216.34:8080" {
-		t.Fatalf("connect = atyp %d target %q; want pinned IP form 93.184.216.34:8080", got.atyp, got.hostport)
-	}
-}
-
-func TestUpstreamSocks5Auth(t *testing.T) {
-	_, addr, wait := fakeSocks5(t, 0x02, [2]string{"susr", "spw"})
-	p := newPolicyWithUpstream(t, "socks5://susr:spw@"+addr, nil)
-	conn, _, err := p.DialPinned(context.Background(), "api.example", 443, "https")
-	if err != nil {
-		t.Fatalf("DialPinned: %v", err)
-	}
-	tunnelRoundTrip(t, conn)
-	conn.Close()
-	got := wait()
-	if got.greetNMethods != 1 || got.methods[0] != 0x02 {
-		t.Fatalf("greeting must offer only 0x02, got %v %v", got.methods, got.greetNMethods)
-	}
-	if got.user != "susr" || got.pass != "spw" {
-		t.Fatalf("auth = %q/%q", got.user, got.pass)
-	}
-}
-
-func TestUpstreamSocks5WrongCredentials(t *testing.T) {
-	ln, addr := mustListener(t)
-	go func() {
-		c, err := ln.Accept()
-		if err != nil {
-			return
-		}
-		defer c.Close()
-		br := bufio.NewReader(c)
-		h := make([]byte, 3) // VER, NMETHODS, METHOD
-		io.ReadFull(br, h)
-		c.Write([]byte{0x05, 0x02})
-		a := make([]byte, 2) // VER, ULEN
-		io.ReadFull(br, a)
-		ub := make([]byte, int(a[1]))
-		io.ReadFull(br, ub)
-		pb := make([]byte, 1)
-		io.ReadFull(br, pb)
-		pwb := make([]byte, int(pb[0]))
-		io.ReadFull(br, pwb)
-		c.Write([]byte{0x01, 0x01}) // auth failure
-	}()
-	p := newPolicyWithUpstream(t, "socks5://u:x@"+addr, nil)
-	_, _, err := p.DialPinned(context.Background(), "api.example", 443, "https")
-	if err == nil || !strings.Contains(err.Error(), "refused") {
-		t.Fatalf("want auth refused error, got %v", err)
-	}
-}
-
-// TestUpstreamSocks5RejectsUnauthSelection: we offered ONLY 0x02 (we have
-// credentials); a server selecting 0x00 must never carry our flow onward
-// uncredentialed.
-func TestUpstreamSocks5RejectsUnauthSelection(t *testing.T) {
-	ln, addr := mustListener(t)
-	go func() {
-		c, err := ln.Accept()
-		if err != nil {
-			return
-		}
-		defer c.Close()
-		br := bufio.NewReader(c)
-		h := make([]byte, 3)
-		io.ReadFull(br, h)
-		c.Write([]byte{0x05, 0x00}) // noncompliant: picks NO AUTH
-		io.Copy(io.Discard, br)
-	}()
-	p := newPolicyWithUpstream(t, "socks5://u:p@"+addr, nil)
-	_, _, err := p.DialPinned(context.Background(), "api.example", 443, "https")
-	if err == nil || !strings.Contains(err.Error(), "unexpected auth method") {
-		t.Fatalf("want unexpected-auth error, got %v", err)
-	}
-}
-
-// TestUpstreamSocks5BadCredentialShape: an RFC-1929-invalid credential shape
-// (empty username) that Settings can hold must fail the DIAL cleanly, not the
-// process.
-func TestUpstreamSocks5BadCredentialShape(t *testing.T) {
-	ln, addr := mustListener(t)
-	go func() {
-		c, err := ln.Accept()
-		if err != nil {
-			return
-		}
-		defer c.Close()
-		br := bufio.NewReader(c)
-		h := make([]byte, 3)
-		io.ReadFull(br, h)
-		c.Write([]byte{0x05, 0x02}) // negotiate auth; client must then bail
-		io.Copy(io.Discard, br)
-	}()
-	p := newPolicyWithUpstream(t, "socks5://:pw@"+addr, nil)
-	_, _, err := p.DialPinned(context.Background(), "api.example", 443, "https")
-	if err == nil || !strings.Contains(err.Error(), "1-255") {
-		t.Fatalf("want credential-shape dial error, got %v", err)
-	}
-}
-
-// --- decision-before-transport invariants ------------------------------------
-
-func TestUpstreamDenyNeverDials(t *testing.T) {
-	ln, addr := mustListener(t)
-	conns := make(chan struct{}, 8)
+	t.Cleanup(func() { ln.Close() })
 	go func() {
 		for {
 			c, err := ln.Accept()
 			if err != nil {
 				return
 			}
-			conns <- struct{}{}
-			c.Close()
+			go func() { defer c.Close(); handle(c) }()
 		}
 	}()
-	lg, path := newTempLogger(t)
-	p := newPolicyWithUpstream(t, "http://"+addr, lg)
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	if _, _, err := p.DialPinned(ctx, "blocked.example", 443, "https"); err == nil {
-		t.Fatal("want deny for blocked.example")
+	return netip.MustParseAddrPort(ln.Addr().String())
+}
+
+func newOperatorProxy(t *testing.T, scheme string, auth bool) *operatorProxy {
+	o := &operatorProxy{scheme: scheme, auth: auth, bound: "\x01\x00\x00\x00\x00\x00\x00"}
+	o.addr = serveProxy(t, o.handle)
+	return o
+}
+
+func (o *operatorProxy) handle(c net.Conn) {
+	o.mu.Lock()
+	o.conns++
+	o.mu.Unlock()
+	br := bufio.NewReader(c)
+	read := func(n int) string {
+		b := make([]byte, n)
+		_, _ = io.ReadFull(br, b)
+		return string(b)
 	}
-	select {
-	case <-conns:
-		t.Fatal("denied target dialed the upstream")
-	case <-time.After(200 * time.Millisecond):
+	var target, opened string
+	if o.scheme == "http" {
+		r, err := http.ReadRequest(br)
+		if err != nil {
+			return
+		}
+		want := ""
+		if o.auth {
+			want = "Basic " + base64.StdEncoding.EncodeToString([]byte(upstreamUser+":"+upstreamPass))
+		}
+		if r.Method != http.MethodConnect || r.Header.Get("Proxy-Authorization") != want || r.Host != r.RequestURI {
+			_, _ = io.WriteString(c, "HTTP/1.1 407 Proxy Authentication Required\r\n\r\n")
+			return
+		}
+		target, opened = r.RequestURI, "HTTP/1.1 200 Connection established\r\n\r\n"
+	} else {
+		methods := read(int(read(2)[1]))
+		if o.auth {
+			if !strings.Contains(methods, "\x02") {
+				return
+			}
+			_, _ = io.WriteString(c, "\x05\x02")
+			user := read(int(read(2)[1]))
+			ok := user == upstreamUser && read(int(read(1)[0])) == upstreamPass
+			if _, _ = io.WriteString(c, map[bool]string{true: "\x01\x00", false: "\x01\x01"}[ok]); !ok {
+				return
+			}
+		} else {
+			_, _ = io.WriteString(c, "\x05\x00")
+		}
+		if read(4) != "\x05\x01\x00\x01" { // CONNECT to an IPv4 address, never a name
+			return
+		}
+		ip, port := net.IP(read(4)), read(2)
+		target = fmt.Sprintf("%s:%d", ip, int(port[0])<<8|int(port[1]))
+		opened = "\x05\x00\x00" + o.bound
 	}
-	lines := readAuditLines(t, *path)
-	if len(lines) != 1 || lines[0]["decision"] != "deny" {
-		t.Fatalf("audit = %v", lines)
+	o.mu.Lock()
+	o.targets = append(o.targets, target)
+	o.mu.Unlock()
+	up, err := net.Dial("tcp", target)
+	if err != nil {
+		return
+	}
+	defer up.Close()
+	_, _ = io.WriteString(c, opened)
+	relayBidirectional(c, br, up)
+}
+
+// asked returns how many connections the proxy got and their targets, in order.
+func (o *operatorProxy) asked() (int, []string) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	slices.Sort(o.targets)
+	return o.conns, slices.Clone(o.targets)
+}
+
+// throughUpstream sends pol through the proxy at addr and fails the test on any
+// connection that pol opens to a target itself.
+func throughUpstream(t *testing.T, pol *EgressPolicy, scheme string, addr netip.AddrPort, auth bool) {
+	pol.upstream = &upstreamProxy{scheme: scheme, addr: addr, timeout: 10 * time.Second}
+	if auth {
+		pol.upstream.user = url.UserPassword(upstreamUser, upstreamPass)
+	}
+	pol.Dialer = func(_ context.Context, _, addr string) (net.Conn, error) {
+		t.Errorf("direct connection to %s", addr)
+		return nil, errors.New("direct connection")
 	}
 }
 
-func TestUpstreamFailureAuditedAsError(t *testing.T) {
-	// Nothing listens on the port we point at -> connection refused.
+func serveSOCKS(t *testing.T, p *EgressProxy) string {
+	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	addr := ln.Addr().String()
-	ln.Close()
-	lg, path := newTempLogger(t)
-	p := newPolicyWithUpstream(t, "http://"+addr, lg)
-	_, _, err = p.DialPinned(context.Background(), "api.example", 443, "https")
-	if err == nil {
-		t.Fatal("want refused error")
-	}
-	lines := readAuditLines(t, *path)
-	if len(lines) != 1 {
-		t.Fatalf("audit lines = %d", len(lines))
-	}
-	m := lines[0]
-	if m["decision"] != "error" || m["upstream"] != "http://"+addr || m["resolved_ip"] != "93.184.216.34" {
-		t.Fatalf("audit = %v; want error row naming upstream and pinned ip", m)
-	}
+	t.Cleanup(func() { ln.Close() })
+	go func() { _ = p.ServeSOCKS5(context.Background(), ln) }()
+	return ln.Addr().String()
 }
 
-// --- fingerprint hot-recreation ------------------------------------------------
-
-func TestScopeFingerprintTracksUpstream(t *testing.T) {
-	base := scopeFingerprint([]string{"a.example"}, nil, nil, "")
-	same := scopeFingerprint([]string{"a.example"}, nil, nil, "  ")
-	changed := scopeFingerprint([]string{"a.example"}, nil, nil, "http://proxy:3128")
-	if base != same {
-		t.Fatal("blank upstream must normalize to direct")
-	}
-	if base == changed {
-		t.Fatal("upstream change must alter the fingerprint")
-	}
-	// Review blocker 5: the fingerprint is kept and compared; it must not
-	// retain the raw URL, and a credential change must still alter it.
-	fp := scopeFingerprint([]string{"a.example"}, nil, nil, "http://usr:sup3rs3cr3t@proxy:3128")
-	if strings.Contains(fp, "sup3rs3cr3t") {
-		t.Fatalf("fingerprint must not retain the raw password: %q", fp)
-	}
-	other := scopeFingerprint([]string{"a.example"}, nil, nil, "http://usr:s3cr3t@proxy:3128")
-	if fp == other || base == other {
-		t.Fatal("credential change must alter the fingerprint")
-	}
-}
-
-// --- redaction helper (review blocker 1 sink) --------------------------------
-
-func TestRedactProxyURL(t *testing.T) {
-	tests := []struct{ name, raw, want string }{
-		{name: "empty stays empty", raw: "", want: ""},
-		{name: "no userinfo unchanged", raw: "http://proxy.corp:3128", want: "http://proxy.corp:3128"},
-		{name: "username only kept", raw: "http://usr@proxy.corp:3128", want: "http://usr@proxy.corp:3128"},
-		// Parse failures cannot use url.URL, the textual path must still
-		// strip the userinfo span.
-		{name: "parse failure strips userinfo", raw: "http://usr:pw@exa mple.com:3128", want: "http://[REDACTED]@exa mple.com:3128"},
-		{name: "no scheme passthrough", raw: "proxy.corp:3128", want: "proxy.corp:3128"},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if got := redactProxyURL(tt.raw); got != tt.want {
-				t.Fatalf("redactProxyURL(%q) = %q, want %q", tt.raw, got, tt.want)
-			}
-		})
-	}
-	// The masked-password form is asserted structurally (username kept,
-	// password gone, host intact) so it does not depend on the placeholder
-	// literal.
-	t.Run("password replaced, username and host kept", func(t *testing.T) {
-		got := redactProxyURL("http://usr:pw@proxy.corp:3128")
-		if !strings.HasPrefix(got, "http://usr:") || !strings.HasSuffix(got, "@proxy.corp:3128") || strings.Contains(got, ":pw@") {
-			t.Fatalf("redact = %q; want the password replaced, username and host intact", got)
-		}
-		if got == "http://usr@proxy.corp:3128" {
-			t.Fatal("redact must keep a placeholder for the password, not drop the separator")
-		}
-	})
-}
-
-// --- CONNECT response shapes (reviewer-requested depth) ----------------------
-
-// TestUpstreamCONNECTResponseShapes covers the response-head variants the
-// original suite left at happy-path: extra headers, malformed status,
-// refused codes, and a head that never terminates (EOF inside headers).
-// The success case doubles as a carry-over proof: bytes after the blank
-// line must reach the tunnel intact.
-func TestUpstreamCONNECTResponseShapes(t *testing.T) {
-	tests := []struct {
-		name    string
-		resp    string // bytes the fake upstream writes after CONNECT
-		wantErr string // "" = expect success + "AB" carry-over
-	}{
-		{name: "headers before blank line", resp: "HTTP/1.1 200 OK\r\nProxy-Connection: keep-alive\r\nX-Proxy: corp\r\n\r\nAB", wantErr: ""},
-		{name: "malformed status line", resp: "we are good\r\n\r\n", wantErr: "malformed status line"},
-		{name: "refused 502", resp: "HTTP/1.1 502 Bad Gateway\r\n\r\n", wantErr: "refused"},
-		{name: "head without blank line EOFs", resp: "HTTP/1.1 200 OK\r\nX: y\r\n", wantErr: "headers"},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			ln, addr := mustListener(t)
-			go func() {
-				c, err := ln.Accept()
-				if err != nil {
-					return
-				}
-				defer c.Close()
-				br := bufio.NewReader(c)
-				if _, err := httpReadRequest(br); err != nil {
-					return
-				}
-				c.Write([]byte(tt.resp))
-				_, _ = io.Copy(c, br)
-			}()
-			p := newPolicyWithUpstream(t, "http://"+addr, nil)
-			conn, _, err := p.DialPinned(context.Background(), "api.example", 443, "https")
-			if tt.wantErr == "" {
-				if err != nil {
-					t.Fatalf("dial: %v", err)
-				}
-				defer conn.Close()
-				_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
-				pre := make([]byte, 2)
-				if _, err := io.ReadFull(conn, pre); err != nil || string(pre) != "AB" {
-					t.Fatalf("carry bytes = %q, %v; want AB", pre, err)
-				}
-				return
-			}
-			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
-				t.Fatalf("want %q error, got %v", tt.wantErr, err)
-			}
-		})
-	}
-}
-
-// TestUpstreamSocks5BNDShapes: the bound-address field must drain per ATYP
-// (IPv6 variant) and reject unknown ATYPs outright.
-func TestUpstreamSocks5BNDShapes(t *testing.T) {
-	tests := []struct {
-		name    string
-		atyp    byte
-		bnd     []byte
-		wantErr string
-	}{
-		{name: "IPv6 bound addr drained", atyp: 0x04, bnd: make([]byte, 16+2), wantErr: ""},
-		{name: "unknown ATYP refused", atyp: 0x05, bnd: []byte{0, 0}, wantErr: "unknown ATYP"},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			ln, addr := mustListener(t)
-			go func() {
-				c, err := ln.Accept()
-				if err != nil {
-					return
-				}
-				defer c.Close()
-				br := bufio.NewReader(c)
-				h := make([]byte, 3)
-				if _, err := io.ReadFull(br, h); err != nil {
-					return
-				}
-				c.Write([]byte{0x05, 0x00})
-				r := make([]byte, 10)
-				if _, err := io.ReadFull(br, r); err != nil {
-					return
-				}
-				c.Write(append([]byte{0x05, 0x00, 0x00, tt.atyp}, tt.bnd...))
-				_, _ = io.Copy(c, br)
-			}()
-			p := newPolicyWithUpstream(t, "socks5://"+addr, nil)
-			conn, _, err := p.DialPinned(context.Background(), "api.example", 8080, "http")
-			if tt.wantErr == "" {
-				if err != nil {
-					t.Fatalf("dial: %v", err)
-				}
-				tunnelRoundTrip(t, conn)
-				conn.Close()
-				return
-			}
-			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
-				t.Fatalf("want %q error, got %v", tt.wantErr, err)
-			}
-		})
-	}
-}
-
-// --- tunnel conn semantics ----------------------------------------------------
-
-// plainConn strips the CloseWrite capability from a conn (net.Pipe gained its
-// own; the TLS case that motivated the fallback has none either).
-type plainConn struct{ net.Conn }
-
-func TestBufferedConnCloseWrite(t *testing.T) {
-	t.Run("delegates on TCP", func(t *testing.T) {
-		ln, addr := mustListener(t)
-		done := make(chan error, 1)
-		go func() {
-			peer, err := ln.Accept()
-			if err != nil {
-				done <- err
-				return
-			}
-			defer peer.Close()
-			_, err = io.ReadAll(peer) // EOF only after our CloseWrite
-			done <- err
-		}()
-		c, err := net.Dial("tcp", addr)
-		if err != nil {
-			t.Fatal(err)
-		}
-		bc := &bufferedConn{Conn: c}
-		if _, err := bc.Write([]byte("hi")); err != nil {
-			t.Fatal(err)
-		}
-		if err := bc.CloseWrite(); err != nil {
-			t.Fatalf("CloseWrite: %v", err)
-		}
-		if err := <-done; err != nil {
-			t.Fatalf("peer read after CloseWrite: %v", err)
-		}
-		c.Close()
-	})
-	t.Run("falls back to Close without CloseWrite", func(t *testing.T) {
-		p1, p2 := net.Pipe()
-		defer p2.Close()
-		bc := &bufferedConn{Conn: plainConn{p1}}
-		if err := bc.CloseWrite(); err != nil {
-			t.Fatalf("fallback CloseWrite: %v", err)
-		}
-		if _, err := p2.Read(make([]byte, 1)); err == nil {
-			t.Fatal("peer must see the close")
-		}
-	})
-}
-
-// TestProxyPlainHTTPDirectOriginForm guards blocker 3 in the other
-// direction: with no upstream configured, the direct path must keep
-// forwarding origin-form exactly as before — the tunnel rewrite must not
-// leak into it.
-func TestProxyPlainHTTPDirectOriginForm(t *testing.T) {
-	ln, addr := mustListener(t)
-	seen := make(chan [2]string, 1)
-	go func() {
-		c, err := ln.Accept()
-		if err != nil {
-			return
-		}
-		defer c.Close()
-		req, err := httpReadRequest(bufio.NewReader(c))
-		if err != nil {
-			return
-		}
-		seen <- [2]string{req.authority, req.header.Get("Host")}
-		c.Write([]byte("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"))
-	}()
-	lg, _ := newTempLogger(t)
-	p, err := NewEgressPolicy("direct-form", []string{"api.example"}, nil, lg)
+// wireStatus sends raw to an HTTP proxy and returns the status and the body.
+func wireStatus(t *testing.T, addr, raw string) (int, string) {
+	t.Helper()
+	c := dialWire(t, addr)
+	_, _ = io.WriteString(c, raw)
+	resp, err := http.ReadResponse(bufio.NewReader(c), nil)
 	if err != nil {
-		t.Fatal(err)
-	}
-	p.Resolver = testResolver()
-	p.Dialer = func(context.Context, string, string) (net.Conn, error) { return net.Dial("tcp", addr) }
-	ts := httptest.NewServer(NewEgressProxy(p))
-	defer ts.Close()
-	client := &http.Client{Transport: &http.Transport{
-		Proxy: func(*http.Request) (*url.URL, error) { return url.Parse(ts.URL) },
-	}}
-	resp, err := client.Get("http://api.example/x")
-	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("%q: %v", raw, err)
 	}
 	body, _ := io.ReadAll(resp.Body)
-	resp.Body.Close()
-	if string(body) != "ok" {
-		t.Fatalf("body = %q", body)
-	}
-	select {
-	case got := <-seen:
-		if got[0] != "/x" || got[1] != "api.example" {
-			t.Fatalf("origin saw %v, want [/x api.example]", got)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("origin never saw a forwarded request")
-	}
+	return resp.StatusCode, string(body)
 }
 
-// --- ExecRequest entry validation (review blocker 5) -------------------------
-
-// TestValidateExecRequestEgressUpstream: the new wire field must be checked
-// at the entry validator with the same rigor as its sibling fields (NUL,
-// size, parseability), and the rejection must be a 400-class error.
-func TestValidateExecRequestEgressUpstream(t *testing.T) {
-	tests := []struct {
-		name     string
-		upstream string
-		wantErr  bool
+// Plain HTTP, CONNECT and SOCKS5, recorded or not, reach the target through the
+// operator's proxy, which is asked for the pinned address and not for the name.
+func TestUpstreamProxyCarriesEveryConnection(t *testing.T) {
+	for _, c := range []struct {
+		scheme, bound string
+		auth          bool
 	}{
-		{name: "empty direct ok", upstream: ""},
-		{name: "valid with creds ok", upstream: "http://u:pw@proxy.corp:3128"},
-		{name: "valid socks5 ok", upstream: "socks5://proxy.corp:1080"},
-		{name: "NUL rejected", upstream: "http://proxy\x00corp:3128", wantErr: true},
-		{name: "oversize rejected", upstream: "http://" + strings.Repeat("a", MaxUpstreamURLBytes), wantErr: true},
-		{name: "unparseable rejected", upstream: "proxy.corp:3128", wantErr: true},
-		{name: "bad scheme rejected", upstream: "socks4://proxy.corp:1080", wantErr: true},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			req := &ExecRequest{Argv: []string{"sh"}, EgressUpstream: tt.upstream}
-			err := ValidateExecRequest(req)
-			if tt.wantErr {
-				if err == nil {
-					t.Fatalf("want validation error for %q", tt.upstream)
+		{"http", "", false},
+		{"http", "", true},
+		{"socks5", "\x01\x7f\x00\x00\x01\x04\x38", false},
+		{"socks5", "\x03\x05proxy\x04\x38", true},
+		{"socks5", "\x04" + strings.Repeat("\x00", 16) + "\x04\x38", true},
+	} {
+		t.Run(fmt.Sprintf("%s auth=%t bound=%d", c.scheme, c.auth, len(c.bound)), func(t *testing.T) {
+			pol, logFile := captureTestPolicy(t)
+			proxy := newOperatorProxy(t, c.scheme, c.auth)
+			proxy.bound = c.bound
+			throughUpstream(t, pol, c.scheme, proxy.addr, c.auth)
+			origin, seen := wireOrigin(t)
+			secure := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = io.WriteString(w, "tls-target")
+			}))
+			defer secure.Close()
+			_, port, _ := net.SplitHostPort(origin)
+			_, securePort, _ := net.SplitHostPort(secure.Listener.Addr().String())
+
+			p := NewEgressProxy(pol)
+			addr := serveWire(t, p)
+			if code, _ := wireStatus(t, addr, "GET http://allowed.example:"+port+"/a HTTP/1.1\r\nHost: v.example\r\n\r\n"); code != 200 {
+				t.Errorf("plain HTTP: status %d", code)
+			} else if got := <-seen; got != "GET /a host=v.example body=0" {
+				t.Errorf("the target got %q", got)
+			}
+			echo := serveProxy(t, func(c net.Conn) { _, _ = io.Copy(c, c) }).String()
+			tunnel, br, resp := connect(t, addr, echo)
+			if resp.StatusCode != 200 {
+				t.Fatalf("CONNECT: %s", resp.Status)
+			}
+			echoes(t, tunnel, br)
+			// The end of the client's data reaches the target: the echo ends too.
+			conn, code := socksConnect(t, serveSOCKS(t, p), echo)
+			if code != 0 {
+				t.Fatalf("SOCKS5: reply %d", code)
+			}
+			echoes(t, conn, conn)
+			_ = conn.(*net.TCPConn).CloseWrite()
+			if rest, err := io.ReadAll(conn); err != nil || len(rest) != 0 {
+				t.Errorf("after the client's end: %q, %v", rest, err)
+			}
+
+			client, rec, _ := captureChain(t, pol)
+			for _, u := range []string{"http://allowed.example:" + port + "/b", "https://allowed.example:" + securePort + "/"} {
+				resp, err := client.Get(u)
+				if err != nil {
+					t.Fatal(err)
 				}
-				if !errors.Is(err, ErrBadRequest) {
-					t.Fatalf("want ErrBadRequest, got %v", err)
+				resp.Body.Close()
+				if resp.StatusCode != 200 {
+					t.Errorf("%s recorded: %s", u, resp.Status)
 				}
-			} else if err != nil {
-				t.Fatalf("unexpected error: %v", err)
+			}
+			if got, _ := rec.requests(); len(got) != 2 {
+				t.Errorf("the recording proxy saw %v", got)
+			}
+
+			want := []string{origin, origin, echo, echo, secure.Listener.Addr().String()}
+			slices.Sort(want)
+			if n, got := proxy.asked(); n != len(want) || !slices.Equal(got, want) {
+				t.Errorf("the operator's proxy got %d connections for %v, want %v", n, got, want)
+			}
+			hops := 0
+			for _, e := range auditEntries(t, logFile) {
+				if e.Decision == EgressDecisionUpstreamProxy {
+					hops++
+				} else if e.Decision != "allow" || e.ResolvedIP != "127.0.0.1" {
+					t.Errorf("audit entry %+v", e)
+				}
+			}
+			if hops != len(want) {
+				t.Errorf("%d entries %s for %d connections", hops, EgressDecisionUpstreamProxy, len(want))
 			}
 		})
 	}
+}
+
+// The scope, the block rules, the Host check and the never-list decide first: a
+// refused target never becomes known to the operator's proxy.
+func TestUpstreamProxyIsNotAskedForARefusedTarget(t *testing.T) {
+	pol, logFile := captureTestPolicy(t)
+	if err := pol.SetDeny([]DenyRule{{Kind: "exact_domain", Pattern: "admin.example"}}); err != nil {
+		t.Fatal(err)
+	}
+	proxy := newOperatorProxy(t, "http", false)
+	throughUpstream(t, pol, "http", proxy.addr, false)
+	p := NewEgressProxy(pol)
+	addr, socks := serveWire(t, p), serveSOCKS(t, p)
+	for _, c := range []struct {
+		request string
+		status  int
+	}{
+		{"GET http://other.example/ HTTP/1.1\r\nHost: other.example\r\n\r\n", 403},
+		{"GET http://127.0.0.2/ HTTP/1.1\r\nHost: 127.0.0.2\r\n\r\n", 403},
+		{"GET http://rebind.allowed.example/ HTTP/1.1\r\nHost: rebind.allowed.example\r\n\r\n", 403},
+		{"GET http://nowhere.allowed.example/ HTTP/1.1\r\nHost: nowhere.allowed.example\r\n\r\n", 502},
+		{"GET http://allowed.example/ HTTP/1.1\r\nHost: admin.example\r\n\r\n", 403},
+		{"GET http://allowed.example/ HTTP/1.1\r\nHost:\r\n\r\n", 400},
+		{"CONNECT other.example:443 HTTP/1.1\r\nHost: other.example:443\r\n\r\n", 403},
+		{"CONNECT 169.254.169.254:80 HTTP/1.1\r\nHost: 169.254.169.254:80\r\n\r\n", 403},
+	} {
+		if code, _ := wireStatus(t, addr, c.request); code != c.status {
+			t.Errorf("%q: status %d, want %d", c.request, code, c.status)
+		}
+	}
+	if _, code := socksConnect(t, socks, "127.0.0.2:80"); code != 2 {
+		t.Errorf("SOCKS5: reply %d, want 2", code)
+	}
+	client, _, _ := captureChain(t, pol)
+	if resp, err := client.Get("http://other.example/"); err != nil || resp.StatusCode != 403 {
+		t.Errorf("recorded: %v, %v", resp, err)
+	}
+	if n, targets := proxy.asked(); n != 0 {
+		t.Errorf("the operator's proxy got %d connections for %v", n, targets)
+	}
+	for _, e := range auditEntries(t, logFile) {
+		if e.Decision != "deny" && e.Decision != EgressDecisionResolveFailed {
+			t.Errorf("audit entry %+v", e)
+		}
+	}
+}
+
+// Whatever goes wrong with the operator's proxy, no connection is made without
+// it. The failure is reported as its own, without its credentials.
+func TestUpstreamProxyFailsClosed(t *testing.T) {
+	// scripted answers each message of the client with the next text, then
+	// closes the connection.
+	scripted := func(answers ...string) func(net.Conn) {
+		return func(c net.Conn) {
+			for _, a := range answers {
+				if _, err := c.Read(make([]byte, 4096)); err != nil {
+					return
+				}
+				_, _ = io.WriteString(c, a)
+			}
+		}
+	}
+	hang := make(chan struct{})
+	t.Cleanup(func() { close(hang) }) // a defer would run before the parallel subtests
+	leak := base64.StdEncoding.EncodeToString([]byte(upstreamUser + ":" + upstreamPass))
+	for _, c := range []struct {
+		name, scheme string
+		handle       func(net.Conn)
+		says         string // what the operator reads
+	}{
+		{"nothing listens", "http", nil, "cannot be reached"},
+		{"nothing listens", "socks5", nil, "cannot be reached"},
+		{"closes at once", "http", scripted(), ""}, // on the write or on the read
+		{"closes at once", "socks5", scripted(), ""},
+		{"says nothing", "http", func(net.Conn) { <-hang }, "gave no answer in time"},
+		{"says nothing", "socks5", func(net.Conn) { <-hang }, "gave no answer in time"},
+		{"another protocol", "http", scripted("SSH-2.0-OpenSSH_9.9\r\n"), "does not answer as an HTTP proxy"},
+		{"another protocol", "socks5", scripted("HTTP/1.1 400 Bad Request\r\n\r\n"), "does not answer as a SOCKS5 proxy"},
+		{"refuses the credentials", "http", scripted("HTTP/1.1 407 Basic " + leak + "\r\nX-Sent: " + leak + "\r\n\r\n" + leak), "answered CONNECT with status 407"},
+		{"refuses the port", "http", scripted("HTTP/1.1 403 Forbidden\r\n\r\n"), "answered CONNECT with status 403"},
+		{"cannot reach the target", "http", scripted("HTTP/1.1 503 connection refused\r\n\r\n"), "answered CONNECT with status 503"},
+		{"no common method", "socks5", scripted("\x05\xff"), "asks for another authentication"},
+		{"refuses the credentials", "socks5", scripted("\x05\x02", "\x01\x01"), "refused the user name or password"},
+		{"general failure", "socks5", scripted("\x05\x00", "\x05\x01\x00\x01\x00\x00\x00\x00\x00\x00"), "answered with SOCKS5 reply 1"},
+		{"refuses the target", "socks5", scripted("\x05\x00", "\x05\x02\x00\x01\x00\x00\x00\x00\x00\x00"), "answered with SOCKS5 reply 2"},
+		{"stops inside the answer", "socks5", scripted("\x05\x00", "\x05\x00\x00\x01\x00"), "closed the connection without an answer"},
+	} {
+		t.Run(c.scheme+" "+c.name, func(t *testing.T) {
+			t.Parallel()
+			pol, logFile := captureTestPolicy(t)
+			addr := netip.MustParseAddrPort("127.0.0.1:1")
+			if c.handle != nil {
+				addr = serveProxy(t, c.handle)
+			}
+			throughUpstream(t, pol, c.scheme, addr, true)
+			start := time.Now()
+			if c.name == "says nothing" {
+				pol.upstream.timeout = 300 * time.Millisecond
+			}
+			target := serveProxy(t, func(net.Conn) { t.Error("the target was reached") }).String()
+			_, port, _ := net.SplitHostPort(target)
+
+			p := NewEgressProxy(pol)
+			proxy := serveWire(t, p)
+			said := ""
+			for _, request := range []string{
+				"GET http://allowed.example:" + port + "/ HTTP/1.1\r\nHost: allowed.example\r\n\r\n",
+				"CONNECT allowed.example:" + port + " HTTP/1.1\r\nHost: allowed.example\r\n\r\n",
+			} {
+				code, body := wireStatus(t, proxy, request)
+				said += body
+				if code != http.StatusBadGateway || !strings.Contains(body, EnvEgressUpstreamProxy) || !strings.Contains(body, c.says) {
+					t.Errorf("%q: status %d %q, want 502 naming the setting, %q", request, code, body, c.says)
+				}
+			}
+			// Not 5: nmap would report the port of the target as closed.
+			if _, code := socksConnect(t, serveSOCKS(t, p), target); code != 1 {
+				t.Errorf("SOCKS5: reply %d, want 1", code)
+			}
+			client, _, _ := captureChain(t, pol)
+			if resp, err := client.Get("http://allowed.example:" + port + "/"); err != nil || resp.StatusCode != http.StatusBadGateway {
+				t.Errorf("recorded plain HTTP: %v, %v", resp, err)
+			}
+			if _, err := client.Get("https://allowed.example:" + port + "/"); err == nil {
+				t.Error("recorded CONNECT: no error")
+			}
+
+			if c.name == "says nothing" && time.Since(start) < 5*pol.upstream.timeout {
+				t.Errorf("answered after %v, want the time limit", time.Since(start))
+			}
+
+			var own []string
+			for _, e := range auditEntries(t, logFile) {
+				if e.Decision == EgressDecisionUpstreamProxyError {
+					own = append(own, e.Protocol)
+				} else if e.Decision == EgressDecisionError {
+					t.Errorf("logged as a failure of the target: %+v", e)
+				}
+			}
+			slices.Sort(own)
+			if want := []string{"capture-http", "capture-https-connect", "http", "https-connect", "socks5"}; !slices.Equal(own, want) {
+				t.Errorf("%s logged for %v, want %v", EgressDecisionUpstreamProxyError, own, want)
+			}
+			raw, _ := os.ReadFile(logFile)
+			for _, secret := range []string{upstreamUser, upstreamPass, leak, addr.String()} {
+				if strings.Contains(said+string(raw), secret) {
+					t.Errorf("%q in an answer or in the audit log:\n%s%s", secret, said, raw)
+				}
+			}
+		})
+	}
+}
+
+// What a SOCKS5 proxy says about the target reads as it does without a proxy, so
+// that a port scan still tells a closed port from an unreachable host.
+func TestUpstreamProxyKeepsTheAnswerOfTheTarget(t *testing.T) {
+	for _, reply := range []byte{3, 4, 5, 6} {
+		pol, logFile := captureTestPolicy(t)
+		throughUpstream(t, pol, "socks5", serveProxy(t, func(c net.Conn) {
+			b := make([]byte, 64)
+			_, _ = c.Read(b)
+			_, _ = c.Write([]byte{5, 0})
+			_, _ = c.Read(b)
+			_, _ = c.Write([]byte{5, reply, 0, 1, 0, 0, 0, 0, 0, 0})
+		}), false)
+		if _, code := socksConnect(t, serveSOCKS(t, NewEgressProxy(pol)), "127.0.0.1:81"); code != reply {
+			t.Errorf("reply %d reaches the client as %d", reply, code)
+		}
+		if log := auditEntries(t, logFile); len(log) != 2 || log[0].Decision != EgressDecisionUpstreamProxy || log[1].Decision != EgressDecisionError {
+			t.Errorf("reply %d: audit %+v, want %s and %s", reply, log, EgressDecisionUpstreamProxy, EgressDecisionError)
+		}
+	}
+}
+
+// The audit log names a connection before the operator's proxy hears of it.
+func TestUpstreamProxyIsLoggedBeforeTheHop(t *testing.T) {
+	pol, logFile := captureTestPolicy(t)
+	before := make(chan []byte, 1)
+	throughUpstream(t, pol, "http", serveProxy(t, func(net.Conn) {
+		raw, _ := os.ReadFile(logFile)
+		before <- raw
+	}), false)
+	_, _, err := pol.DialPinned(context.Background(), "allowed.example", 8443, "https-connect")
+	if err == nil {
+		t.Fatal("connected")
+	}
+	log := auditEntries(t, logFile)
+	if len(log) != 2 || log[1].Decision != EgressDecisionUpstreamProxyError {
+		t.Fatalf("audit %+v, want the hop and its failure", log)
+	}
+	e := log[0]
+	e.TS = ""
+	if want := (EgressLogEntry{TaskID: "cap-1", Host: "allowed.example", Port: 8443, ResolvedIP: "127.0.0.1", Protocol: "https-connect", Decision: EgressDecisionUpstreamProxy}); e != want {
+		t.Errorf("entry %+v, want %+v", e, want)
+	}
+	if raw := string(<-before); strings.Count(raw, "\n") != 1 || !strings.Contains(raw, `"`+EgressDecisionUpstreamProxy+`"`) {
+		t.Errorf("the log when the proxy got the connection: %q", raw)
+	}
+}
+
+// The error of a tunnel that breaks after it was opened names the peer of the
+// connection, which is the operator's proxy.
+func TestUpstreamProxyAddressStaysOutOfABrokenTunnel(t *testing.T) {
+	pol, _ := captureTestPolicy(t)
+	addr := serveProxy(t, func(c net.Conn) {
+		b := make([]byte, 4096)
+		_, _ = c.Read(b)
+		_, _ = io.WriteString(c, "HTTP/1.1 200 OK\r\n\r\n")
+		_, _ = c.Read(b)
+		_ = c.(*net.TCPConn).SetLinger(0) // reset
+	})
+	throughUpstream(t, pol, "http", addr, false)
+	code, body := wireStatus(t, serveWire(t, NewEgressProxy(pol)), "GET http://allowed.example/ HTTP/1.1\r\nHost: allowed.example\r\n\r\n")
+	if code != http.StatusBadGateway || !strings.Contains(body, "reset") {
+		t.Errorf("%d %q, want a 502 for the reset", code, body)
+	}
+	if strings.Contains(body, addr.Addr().String()) || strings.Contains(body, fmt.Sprint(addr.Port())) {
+		t.Errorf("%q names the proxy at %s", body, addr)
+	}
+}
+
+// The direct leg answers the recording proxy with the name of the setting, and not
+// before the last byte of the request.
+func TestUpstreamProxyFailureIsMarkedForTheRecorder(t *testing.T) {
+	pol, _ := captureTestPolicy(t)
+	throughUpstream(t, pol, "http", netip.MustParseAddrPort("127.0.0.1:1"), false)
+	leg := NewEgressProxy(pol)
+	leg.FromRecorder = true
+	leg.CaptureDirectToken = testCaptureToken
+	addr := serveWire(t, leg)
+	// The direct leg requires the capture token on every request, so each carries
+	// it (the recording proxy does the same); the third also overrides the Host.
+	tokenAuth := directLegAuth("", testCaptureToken)
+	overrideAuth := directLegAuth("v.example", testCaptureToken)
+	for _, request := range []string{
+		"CONNECT allowed.example:443 HTTP/1.1\r\nHost: allowed.example:443\r\nProxy-Authorization: " + tokenAuth + "\r\n\r\n",
+		"GET http://allowed.example/ HTTP/1.1\r\nHost: allowed.example\r\nProxy-Authorization: " + tokenAuth + "\r\n\r\n",
+		"POST http://allowed.example/ HTTP/1.1\r\nHost: allowed.example\r\nProxy-Authorization: " + overrideAuth +
+			"\r\nContent-Length: 1000000\r\n\r\n" + strings.Repeat("x", 1000000),
+	} {
+		c := dialWire(t, addr)
+		last := len(request) - 1
+		_, _ = io.WriteString(c, request[:last])
+		_ = c.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+		if n, err := c.Read(make([]byte, 1)); n != 0 || !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Errorf("%.40q: answered before its last byte (%v)", request, err)
+			continue
+		}
+		_ = c.SetReadDeadline(time.Now().Add(20 * time.Second))
+		_, _ = io.WriteString(c, request[last:])
+		if got, err := io.ReadAll(c); err != nil || string(got) != EnvEgressUpstreamProxy+"\r\n\r\n" {
+			t.Errorf("%.40q: answer %q, %v", request, got, err)
+		}
+	}
+}
+
+// The header of the answer to CONNECT is bounded, the tunnel after it is not, and
+// interim answers are not the final one.
+func TestUpstreamProxyConnectAnswer(t *testing.T) {
+	answering := func(answer string) *upstreamProxy {
+		return &upstreamProxy{scheme: "http", timeout: 5 * time.Second, addr: serveProxy(t, func(c net.Conn) {
+			_, _ = c.Read(make([]byte, 4096))
+			_, _ = io.WriteString(c, answer)
+			_, _ = io.Copy(io.Discard, c)
+		})}
+	}
+	ctx := context.Background()
+	conn, err := answering("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\nHTTP/1.1 200 OK\r\n\r\nSSH-2.0-x\r\n").dial(ctx, "tcp", "127.0.0.1:22")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	// A target that speaks first: its bytes came with the answer.
+	if got, err := bufio.NewReader(conn).ReadString('\n'); got != "SSH-2.0-x\r\n" {
+		t.Errorf("after the answer: %q, %v", got, err)
+	}
+	if _, err := answering("HTTP/1.1 101 Switching Protocols\r\n\r\n").dial(ctx, "tcp", "127.0.0.1:22"); err == nil || !strings.Contains(err.Error(), "status 101") {
+		t.Errorf("101: %v", err)
+	}
+
+	endless := &upstreamProxy{scheme: "http", timeout: 5 * time.Second, addr: serveProxy(t, func(c net.Conn) {
+		_, err := io.WriteString(c, "HTTP/1.1 200 OK\r\n")
+		for line := "X-Fill: " + strings.Repeat("x", 1000) + "\r\n"; err == nil; time.Sleep(time.Millisecond) {
+			_, err = io.WriteString(c, line)
+		}
+	})}
+	start := time.Now()
+	if _, err := endless.dial(ctx, "tcp", "127.0.0.1:22"); !errors.Is(err, errUpstreamProxy) || time.Since(start) > 3*time.Second {
+		t.Errorf("endless header: %v after %v, want a failure before the time limit", err, time.Since(start))
+	}
+
+	pol, _ := captureTestPolicy(t)
+	throughUpstream(t, pol, "http", newOperatorProxy(t, "http", false).addr, false)
+	echo := serveProxy(t, func(c net.Conn) { _, _ = io.Copy(c, c) }).String()
+	c, code := socksConnect(t, serveSOCKS(t, NewEgressProxy(pol)), echo)
+	if code != 0 {
+		t.Fatalf("reply %d", code)
+	}
+	sent := strings.Repeat("0123456789abcdef", 5*upstreamProxyMaxHead/16)
+	go func() {
+		_, _ = io.WriteString(c, sent)
+		_ = c.(*net.TCPConn).CloseWrite()
+	}()
+	if got, err := io.ReadAll(c); string(got) != sent {
+		t.Errorf("%d of %d bytes came back: %v", len(got), len(sent), err)
+	}
+}
+
+// Only a peer that does not speak SOCKS5 is called one: ssh -D closes the
+// connection when it cannot reach the target.
+func TestUpstreamProxySOCKS5ClosesWithoutAnAnswer(t *testing.T) {
+	for answer, want := range map[string]string{
+		"":         "does not answer as a SOCKS5 proxy",
+		"SSH-2.0":  "does not answer as a SOCKS5 proxy",
+		"\x05\x00": "closed the connection without an answer",
+	} {
+		u := &upstreamProxy{scheme: "socks5", timeout: 5 * time.Second, addr: serveProxy(t, func(c net.Conn) {
+			_, _ = c.Read(make([]byte, 64))
+			_, _ = io.WriteString(c, answer)
+			_, _ = c.Read(make([]byte, 64))
+		})}
+		if answer == "" {
+			u.addr = serveProxy(t, func(c net.Conn) { _, _ = c.Read(make([]byte, 64)) })
+		}
+		if _, err := u.dial(context.Background(), "tcp", "127.0.0.1:81"); !errors.Is(err, errUpstreamProxy) || !strings.HasSuffix(err.Error(), want) {
+			t.Errorf("%q: %v, want %q", answer, err, want)
+		}
+	}
+}
+
+// The bytes that name an IPv6 target, and the Host of CONNECT that an HTTP/1.1
+// proxy requires.
+func TestUpstreamProxyRequestForAnIPv6Target(t *testing.T) {
+	const target = "[2001:db8::7]:443"
+	ip := netip.MustParseAddr("2001:db8::7").As16()
+	for scheme, c := range map[string]struct{ first, opened, want string }{
+		"http":   {"", "HTTP/1.1 200 OK\r\n\r\n", "CONNECT " + target + " HTTP/1.1\r\nHost: " + target + "\r\n\r\n"},
+		"socks5": {"\x05\x00", "\x05\x00\x00\x01\x00\x00\x00\x00\x00\x00", "\x05\x01\x00\x04" + string(ip[:]) + "\x01\xbb"},
+	} {
+		got := make(chan string, 1)
+		u := &upstreamProxy{scheme: scheme, timeout: 5 * time.Second, addr: serveProxy(t, func(c2 net.Conn) {
+			b := make([]byte, 4096)
+			if c.first != "" {
+				_, _ = c2.Read(b)
+				_, _ = io.WriteString(c2, c.first)
+			}
+			n, _ := c2.Read(b)
+			got <- string(b[:n])
+			_, _ = io.WriteString(c2, c.opened)
+		})}
+		conn, err := u.dial(context.Background(), "tcp", target)
+		if err != nil {
+			t.Fatalf("%s: %v", scheme, err)
+		}
+		conn.Close()
+		if s := <-got; s != c.want {
+			t.Errorf("%s: the proxy got %q, want %q", scheme, s, c.want)
+		}
+	}
+}
+
+// The operator's ADB server is on a local network and is not a target. Only the
+// SOCKS5 path that filters its protocol goes to it directly.
+func TestUpstreamProxyLeavesTheADBEndpointDirect(t *testing.T) {
+	pol, _ := captureTestPolicy(t)
+	proxy := newOperatorProxy(t, "http", false)
+	throughUpstream(t, pol, "http", proxy.addr, false)
+	target := serveProxy(t, func(c net.Conn) { _, _ = io.Copy(c, c) })
+	pol.ADBEndpoints, pol.ADBSerial = []netip.AddrPort{target}, "emulator-5554"
+	var direct []string
+	pol.Dialer = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		direct = append(direct, addr)
+		return (&net.Dialer{}).DialContext(ctx, network, addr)
+	}
+	for _, protocol := range []string{"socks5", "http"} {
+		conn, _, err := pol.DialPinned(context.Background(), target.Addr().String(), int(target.Port()), protocol)
+		if err != nil {
+			t.Fatalf("%s: %v", protocol, err)
+		}
+		conn.Close()
+	}
+	if _, got := proxy.asked(); len(direct) != 1 || !slices.Equal(got, []string{target.String()}) {
+		t.Errorf("direct %v, through the proxy %v, want one each", direct, got)
+	}
+}
+
+// A reloaded policy keeps the proxy: without it the next connection would be direct.
+func TestUpstreamProxySurvivesAPolicyReload(t *testing.T) {
+	pol, _ := captureTestPolicy(t)
+	proxy := newOperatorProxy(t, "socks5", false)
+	fresh := *pol
+	throughUpstream(t, pol, "socks5", proxy.addr, false)
+	pol.Reload = func(context.Context) (*EgressPolicy, error) { return &fresh, nil }
+	echo := serveProxy(t, func(c net.Conn) { _, _ = io.Copy(c, c) }).String()
+	conn, code := socksConnect(t, serveSOCKS(t, NewEgressProxy(pol)), echo)
+	if code != 0 {
+		t.Fatalf("reply %d", code)
+	}
+	echoes(t, conn, conn)
+	if n, _ := proxy.asked(); n != 1 {
+		t.Errorf("the operator's proxy got %d connections, want 1", n)
+	}
+}
+
+func TestParseUpstreamProxy(t *testing.T) {
+	for _, good := range []string{
+		"http://proxy.example:3128", " http://10.0.0.5:8080/ ", "https://proxy.example:8443", "HTTPS://u:p%40ss@proxy.example:8443",
+		"socks5://203.0.113.7:1080", "HTTP://gost:3128",
+		"http://user:p%40ss%2Fword@proxy.example:3128", "socks5://user@proxy.example:1080", "http://[2001:db8::7]:3128",
+	} {
+		if u, err := ParseUpstreamProxy(good); err != nil || u.Hostname() == "" {
+			t.Errorf("%q refused: %v", good, err)
+		}
+	}
+	long := strings.Repeat("s3cr3t", 50)
+	for _, bad := range []string{
+		"proxy.example:3128", "203.0.113.7:3128", "//proxy.example:3128", "http:proxy.example:3128", "http://:3128",
+		"ftp://u:s3cr3t@proxy.example:3128", "socks5h://u:s3cr3t@proxy.example:1080", "socks4://proxy.example:1080",
+		"http://u:s3cr3t@proxy.example", "http://u:s3cr3t@proxy.example:", "http://u:s3cr3t@proxy.example:0",
+		"http://u:s3cr3t@proxy.example:65536", "http://u:s3cr3t@proxy.example:31x8",
+		"http://u:s3cr3t@proxy.example:3128/path", "http://u:s3cr3t@proxy.example:3128?q", "http://u:s3cr3t@proxy.example:3128?q=1",
+		"http://u:s3cr3t@proxy.example:3128#f", "http://u:s3cr3t/x@proxy.example:3128", "http://u:s3cr3t%zz@proxy.example:3128",
+		"http://u:s3cr3t\n@proxy.example:3128", "http://u:s3cr3t@proxy.example:3128, http://b.example:3128",
+		"http://127.0.0.1:3128", "http://[::1]:3128", "http://0.0.0.0:3128", "socks5://169.254.169.254:1080",
+		"http://[::ffff:127.0.0.1]:3128", "http://100.64.0.9:3128", "http://[fe80::1%25eth0]:3128", "http://[fd00::1%25eth0]:3128",
+		"http://224.0.0.1:3128",
+		"socks5://:s3cr3t@proxy.example:1080", "socks5://" + long + "@proxy.example:1080", "socks5://u:" + long + "@proxy.example:1080",
+	} {
+		_, err := ParseUpstreamProxy(bad)
+		if err == nil {
+			t.Errorf("%q accepted", bad)
+		} else if strings.Contains(err.Error(), "s3cr3t") || !strings.Contains(err.Error(), EnvEgressUpstreamProxy) {
+			t.Errorf("%q: error %q shows the value or does not name the setting", bad, err)
+		}
+	}
+}
+
+// The name of the operator's proxy is resolved once, and none of its addresses
+// is reachable as a target, however wide the scope is.
+func TestUseUpstreamProxy(t *testing.T) {
+	names := map[string][]netip.Addr{
+		"proxy.example": {netip.MustParseAddr("2001:db8::7"), netip.MustParseAddr("::ffff:203.0.113.7"), netip.MustParseAddr("203.0.113.8")},
+		"mixed.example": {netip.MustParseAddr("203.0.113.7"), netip.MustParseAddr("169.254.169.254")},
+		"empty.example": nil,
+	}
+	lookups := 0
+	policy := func() *EgressPolicy {
+		pol, err := NewEgressPolicy("t", nil, []string{"0.0.0.0/0", "::/0"}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pol.Resolver = func(_ context.Context, host string) ([]netip.Addr, error) {
+			lookups++
+			if addrs, ok := names[host]; ok {
+				return slices.Clone(addrs), nil
+			}
+			return nil, errors.New("no such host s3cr3t")
+		}
+		return pol
+	}
+	ctx := context.Background()
+	for _, bad := range []string{"http://mixed.example:3128", "http://empty.example:3128", "http://unknown.example:3128", "ftp://proxy.example:3128"} {
+		pol := policy()
+		if err := pol.UseUpstreamProxy(ctx, bad); err == nil || strings.Contains(err.Error(), "s3cr3t") {
+			t.Errorf("%s: %v", bad, err)
+		}
+	}
+	pol := policy()
+	if _, err := pol.Check(ctx, "203.0.113.7", 3128, "socks5"); err != nil {
+		t.Fatalf("before: %v", err)
+	}
+	lookups = 0
+	if err := pol.UseUpstreamProxy(ctx, "socks5://"+url.UserPassword(upstreamUser, upstreamPass).String()+"@proxy.example:1080"); err != nil {
+		t.Fatal(err)
+	}
+	pass, _ := pol.upstream.user.Password()
+	if got := pol.upstream; got.scheme != "socks5" || got.addr.String() != "203.0.113.7:1080" || got.timeout != upstreamProxyTimeout ||
+		got.user.Username() != upstreamUser || pass != upstreamPass || lookups != 1 {
+		t.Errorf("upstream %+v after %d lookups", got, lookups)
+	}
+	for _, addr := range []string{"203.0.113.7", "203.0.113.8", "2001:db8::7", "::ffff:203.0.113.7", "64:ff9b::cb00:7107"} {
+		if _, err := pol.Check(ctx, addr, 1080, "socks5"); !errors.Is(err, ErrEgressDenied) {
+			t.Errorf("target %s: %v, want a refusal", addr, err)
+		}
+	}
+	if _, err := pol.Check(ctx, "203.0.113.9", 1080, "socks5"); err != nil {
+		t.Errorf("a neighbour of the proxy: %v", err)
+	}
+}
+
+// The setting goes to the task's egress proxy only, and only when it is set. An
+// image that does not know it gets an entry it refuses to start with.
+func TestDockerProxyUpstreamProxyEnv(t *testing.T) {
+	t.Setenv("KUBERNETES_SERVICE_HOST", "")
+	var direct []string
+	const value = "http://user:s3cr3t@proxy.example:3128"
+	for _, set := range []string{"", value} {
+		b, f := newFakeProxyDocker(t)
+		b.cfg.EgressUpstreamProxy = set
+		if _, err := b.Exec(context.Background(), "n1", ExecRequest{Argv: []string{"true"}, TimeoutMS: 1000, ScopeCIDRs: []string{"203.0.113.0/24"}}); err != nil {
+			t.Fatalf("Exec: %v", err)
+		}
+		if got := f.envValue(EnvEgressUpstreamProxy); got != set {
+			t.Errorf("proxy %s = %q, want %q", EnvEgressUpstreamProxy, got, set)
+		}
+		has := func(kv string) bool { return strings.HasPrefix(kv, EnvEgressUpstreamProxy) }
+		if set == "" && slices.ContainsFunc(f.env, has) {
+			t.Errorf("%s is present without a value", EnvEgressUpstreamProxy)
+		}
+		if len(f.workerEnv) == 0 || strings.Contains(strings.Join(f.workerEnv, "\n"), "s3cr3t") || slices.ContainsFunc(f.workerEnv, has) {
+			t.Errorf("worker environment: %v", f.workerEnv)
+		}
+		if set == "" {
+			direct = f.env
+			if got := f.envValue("ARTEX_SCOPE_CIDRS"); got != "203.0.113.0/24" {
+				t.Errorf("scope %q without a value", got)
+			}
+			continue
+		}
+		// This is all that an image from before the setting does with the entry.
+		if _, err := NewEgressPolicy("n1", nil, ParseCSV(f.envValue("ARTEX_SCOPE_CIDRS")), nil); err == nil || !strings.Contains(err.Error(), EgressNeedsUpstream) {
+			t.Errorf("the scope of an older image: %v, want an error that shows the entry", err)
+		}
+		tokA := ""
+		for _, kv := range direct {
+			if strings.HasPrefix(kv, EnvPanelDialToken+"=") {
+				tokA = strings.TrimPrefix(kv, EnvPanelDialToken+"=")
+			}
+		}
+		tokB := f.envValue(EnvPanelDialToken)
+		if !IsValidPanelDialToken(tokA) || !IsValidPanelDialToken(tokB) || tokA == tokB {
+			t.Errorf("panel dial tokens should be valid and unique per proxy: %q vs %q", tokA, tokB)
+		}
+		want := slices.Clone(direct)
+		for i, kv := range want {
+			if strings.HasPrefix(kv, "ARTEX_SCOPE_CIDRS=") {
+				want[i] = kv + "," + EgressNeedsUpstream
+			}
+			if strings.HasPrefix(kv, EnvPanelDialToken+"=") {
+				want[i] = EnvPanelDialToken + "=" + tokB
+			}
+		}
+		if want = append(want, EnvEgressUpstreamProxy+"="+value); !slices.Equal(f.env, want) {
+			t.Errorf("proxy environment\n%q, want\n%q", f.env, want)
+		}
+	}
+}
+
+// A proxy container that outlives the start of the runner may have been started
+// without the setting, so Recover reports it. Without the setting it stays a line
+// in the log.
+func TestDockerRecoverReportsAKeptProxy(t *testing.T) {
+	for _, set := range []string{"", "http://proxy.example:3128"} {
+		root := t.TempDir()
+		b := NewDockerBackend(DockerConfig{WorkspaceRoot: root, AuditRoot: root, EgressUpstreamProxy: set})
+		fake := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.Method + " " + r.URL.Path {
+			case "GET /containers/json":
+				list := []any{}
+				for _, id := range []string{"t1", "t2", "t3"} {
+					list = append(list, map[string]any{"Id": "proxy-" + id, "Labels": map[string]string{
+						LabelManagedBy: ManagedByRunner, LabelTask: id, LabelComponent: ComponentProxy}})
+				}
+				_ = json.NewEncoder(w).Encode(list)
+			case "GET /networks":
+				_, _ = w.Write([]byte("[]"))
+			case "DELETE /containers/proxy-t2":
+				w.WriteHeader(http.StatusNoContent)
+			default:
+				w.WriteHeader(http.StatusInternalServerError)
+			}
+		}))
+		t.Cleanup(fake.Close)
+		transport := b.http.Transport.(*http.Transport)
+		transport.DialContext = func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, "tcp", fake.Listener.Addr().String())
+		}
+		t.Cleanup(transport.CloseIdleConnections)
+		n, err := b.Recover(context.Background())
+		if n != 3 || (err != nil) != (set != "") {
+			t.Errorf("setting %q: Recover = %d, %v", set, n, err)
+		}
+		if err != nil && (!strings.Contains(err.Error(), "proxy-t1") || strings.Contains(err.Error(), "proxy-t2") || !strings.Contains(err.Error(), "proxy-t3")) {
+			t.Errorf("Recover: %v, want the two proxies that are left", err)
+		}
+	}
+}
+
+func TestComposeEgressUpstreamProxy(t *testing.T) {
+	for _, file := range []string{"docker-compose.yml", "docker-compose.ghcr.yml", "docker-compose.sandbox.yml"} {
+		raw, err := os.ReadFile("../" + file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var project struct {
+			Services map[string]struct{ Environment map[string]string }
+		}
+		if err := yaml.Unmarshal(raw, &project); err != nil {
+			t.Fatal(err)
+		}
+		for name, svc := range project.Services {
+			got, ok := svc.Environment[EnvEgressUpstreamProxy]
+			if ok != (name == "artex-runner") || ok && got != "${ARTEX_EGRESS_UPSTREAM_PROXY:-}" {
+				t.Errorf("%s: %s on %s = %q", file, EnvEgressUpstreamProxy, name, got)
+			}
+		}
+	}
+}
+
+// TestHealthReportsUpstreamProxyConfiguredWithoutLeakingURL verifies that
+// GET /v1/health reports whether ARTEX_EGRESS_UPSTREAM_PROXY is set (and
+// infrastructure never_cidrs) without ever exposing the proxy host, URL, or
+// credentials.
+func TestHealthReportsUpstreamProxyConfiguredWithoutLeakingURL(t *testing.T) {
+	const secretProxy = "https://opuser:s3cr3tpass@jump.corp.invalid:8443"
+	for _, tc := range []struct {
+		name      string
+		proxy     string
+		wantField bool
+	}{
+		{"configured", secretProxy, true},
+		{"unconfigured", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b, _ := newFakeProxyDocker(t)
+			b.cfg.EgressUpstreamProxy = tc.proxy
+			rs, err := NewRunnerServer("tok-upstream-health", "test", b)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req := httptest.NewRequest(http.MethodGet, "/v1/health", nil)
+			req.Header.Set("Authorization", "Bearer tok-upstream-health")
+			rec := httptest.NewRecorder()
+			rs.Handler().ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status = %d body = %s", rec.Code, rec.Body.String())
+			}
+			raw := rec.Body.String()
+			for _, secret := range []string{"opuser", "s3cr3tpass", "jump.corp.invalid", "8443"} {
+				if strings.Contains(raw, secret) {
+					t.Fatalf("health response leaked %q: %s", secret, raw)
+				}
+			}
+			var got HealthResponse
+			if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+				t.Fatal(err)
+			}
+			if got.EgressUpstreamProxyConfigured != tc.wantField {
+				t.Fatalf("EgressUpstreamProxyConfigured = %v, want %v (body=%s)", got.EgressUpstreamProxyConfigured, tc.wantField, raw)
+			}
+			if got.NeverCIDRsUnavailable {
+				t.Fatalf("NeverCIDRsUnavailable = true on healthy /networks, want false (body=%s)", raw)
+			}
+			if !slices.Contains(got.NeverCIDRs, "172.18.0.0/16") || !slices.Contains(got.NeverCIDRs, "64:ff9b:1::/48") {
+				t.Fatalf("NeverCIDRs missing infrastructure/hard-deny prefixes: %v", got.NeverCIDRs)
+			}
+		})
+	}
+}
+
+// TestUpstreamProxyHTTPSVerifiesTLSByDefault verifies that https:// upstream
+// proxies establish TLS 1.2+ with certificate verification against system roots
+// by default (failing closed on untrusted certs without leaking credentials or
+// falling back to direct connections) and tunnel traffic when trusted.
+func TestUpstreamProxyHTTPSVerifiesTLSByDefault(t *testing.T) {
+	// Generate a self-signed certificate for 127.0.0.1 via httptest.
+	certSrc := httptest.NewTLSServer(nil)
+	leaf := certSrc.Certificate()
+	tlsCert := certSrc.TLS.Certificates[0]
+	certSrc.Close()
+
+	o := &operatorProxy{scheme: "http", auth: true}
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{tlsCert}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() { defer c.Close(); o.handle(c) }()
+		}
+	}()
+	proxyAddr := netip.MustParseAddrPort(ln.Addr().String())
+	echo := serveProxy(t, func(c net.Conn) { _, _ = io.Copy(c, c) }).String()
+	_, echoPort, _ := net.SplitHostPort(echo)
+
+	// 1. Default TLS config (system roots): untrusted self-signed cert fails closed.
+	polUntrusted, logUntrusted := captureTestPolicy(t)
+	polUntrusted.upstream = &upstreamProxy{
+		scheme:     "https",
+		serverName: "127.0.0.1",
+		user:       url.UserPassword(upstreamUser, upstreamPass),
+		addr:       proxyAddr,
+		timeout:    5 * time.Second,
+	}
+	polUntrusted.Dialer = func(_ context.Context, _, addr string) (net.Conn, error) {
+		t.Errorf("untrusted https proxy fell back to direct connection to %s", addr)
+		return nil, errors.New("direct dial forbidden")
+	}
+	pUntrusted := NewEgressProxy(polUntrusted)
+	code, body := wireStatus(t, serveWire(t, pUntrusted), "CONNECT allowed.example:"+echoPort+" HTTP/1.1\r\nHost: allowed.example:"+echoPort+"\r\n\r\n")
+	if code != http.StatusBadGateway || !strings.Contains(body, "failed the TLS handshake") {
+		t.Fatalf("untrusted https proxy: status=%d body=%q, want 502 TLS handshake failure", code, body)
+	}
+	rawLog, _ := os.ReadFile(logUntrusted)
+	for _, secret := range []string{upstreamUser, upstreamPass, proxyAddr.String()} {
+		if strings.Contains(body+string(rawLog), secret) {
+			t.Fatalf("untrusted https proxy error/log leaked %q", secret)
+		}
+	}
+
+	// 2. Trusted CA pool with wrong ServerName still fails closed (hostname verification).
+	pool := x509.NewCertPool()
+	pool.AddCert(leaf)
+	polWrongHost, _ := captureTestPolicy(t)
+	polWrongHost.upstream = &upstreamProxy{
+		scheme:     "https",
+		serverName: "wrong.example",
+		user:       url.UserPassword(upstreamUser, upstreamPass),
+		addr:       proxyAddr,
+		timeout:    5 * time.Second,
+		tlsConfig:  &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12},
+	}
+	polWrongHost.Dialer = func(_ context.Context, _, addr string) (net.Conn, error) {
+		t.Errorf("wrong-host https proxy fell back to direct connection to %s", addr)
+		return nil, errors.New("direct dial forbidden")
+	}
+	if _, _, err := polWrongHost.DialPinned(context.Background(), "allowed.example", int(netip.MustParseAddrPort(echo).Port()), "https-connect"); !errors.Is(err, errUpstreamProxy) {
+		t.Fatalf("wrong ServerName: err = %v, want errUpstreamProxy", err)
+	}
+
+	// 3. Trusted CA pool with matching ServerName tunnels traffic to the pinned address.
+	polTrusted, _ := captureTestPolicy(t)
+	polTrusted.upstream = &upstreamProxy{
+		scheme:     "https",
+		serverName: "127.0.0.1",
+		user:       url.UserPassword(upstreamUser, upstreamPass),
+		addr:       proxyAddr,
+		timeout:    5 * time.Second,
+		tlsConfig:  &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12},
+	}
+	polTrusted.Dialer = func(_ context.Context, _, addr string) (net.Conn, error) {
+		t.Errorf("trusted https proxy fell back to direct connection to %s", addr)
+		return nil, errors.New("direct dial forbidden")
+	}
+	pTrusted := NewEgressProxy(polTrusted)
+	tunnel, br, resp := connect(t, serveWire(t, pTrusted), echo)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("trusted https CONNECT: %s", resp.Status)
+	}
+	echoes(t, tunnel, br)
+	if _, got := o.asked(); !slices.Contains(got, echo) {
+		t.Fatalf("trusted https proxy asked targets = %v, want %s", got, echo)
+	}
+}
+
+// TestHealthBoundsStalledNeverCIDRsLookup verifies that a stalled Docker
+// /networks response cannot consume GET /v1/health's caller deadline.
+func TestHealthBoundsStalledNeverCIDRsLookup(t *testing.T) {
+	networksStalled := make(chan struct{})
+	b := newFakeDockerBackendWithConfig(t, DockerConfig{}, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/_ping":
+			_, _ = w.Write([]byte("OK"))
+		case "/networks":
+			select {
+			case <-networksStalled:
+			default:
+				close(networksStalled)
+			}
+			<-r.Context().Done()
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	rs, err := NewRunnerServer("tok-health-bound", "test", b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel()
+	req := httptest.NewRequest(http.MethodGet, "/v1/health", nil).WithContext(ctx)
+	req.Header.Set("Authorization", "Bearer tok-health-bound")
+	rec := httptest.NewRecorder()
+	start := time.Now()
+	rs.Handler().ServeHTTP(rec, req)
+	elapsed := time.Since(start)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d body = %s, want 200", rec.Code, rec.Body.String())
+	}
+	if ctx.Err() != nil {
+		t.Fatalf("caller health context expired (elapsed=%v): %v", elapsed, ctx.Err())
+	}
+	var got HealthResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if !got.OK || !got.Docker {
+		t.Fatalf("health response = %+v, want OK=true Docker=true", got)
+	}
+	if !got.NeverCIDRsUnavailable {
+		t.Fatalf("expected NeverCIDRsUnavailable=true on stalled /networks, got %+v", got)
+	}
+	if len(got.NeverCIDRs) != 0 {
+		t.Fatalf("expected empty NeverCIDRs on stalled /networks, got %v", got.NeverCIDRs)
+	}
+}
+
+// TestUpstreamProxyHTTPSUnicodeIDNAServerName verifies that UseUpstreamProxy
+// normalizes Unicode DNS hostnames to IDNA ASCII for TLS certificate
+// verification while preserving IP literals unchanged.
+func TestUpstreamProxyHTTPSUnicodeIDNAServerName(t *testing.T) {
+	const unicodeHost = "bücher.example"
+	const asciiHost = "xn--bcher-kva.example"
+
+	// 1. Check UseUpstreamProxy normalization for Unicode DNS name and IP literals.
+	var resolvedHost string
+	pol := &EgressPolicy{
+		Resolver: func(_ context.Context, host string) ([]netip.Addr, error) {
+			resolvedHost = host
+			addrs := []netip.Addr{netip.MustParseAddr("198.51.100.10")}
+			return addrs, nil
+		},
+	}
+	if err := pol.UseUpstreamProxy(context.Background(), "https://"+unicodeHost+":8443"); err != nil {
+		t.Fatalf("UseUpstreamProxy(%s): %v", unicodeHost, err)
+	}
+	if resolvedHost != asciiHost {
+		t.Fatalf("resolved host = %q, want %q", resolvedHost, asciiHost)
+	}
+	if pol.upstream.serverName != asciiHost {
+		t.Fatalf("upstream serverName = %q, want %q", pol.upstream.serverName, asciiHost)
+	}
+
+	for _, ipTC := range []struct {
+		raw  string
+		want string
+	}{
+		{"https://198.51.100.10:8443", "198.51.100.10"},
+		{"https://[2001:db8::1]:8443", "2001:db8::1"},
+	} {
+		ipPol := &EgressPolicy{
+			Resolver: func(_ context.Context, host string) ([]netip.Addr, error) {
+				addrs := []netip.Addr{netip.MustParseAddr(host)}
+				return addrs, nil
+			},
+		}
+		if err := ipPol.UseUpstreamProxy(context.Background(), ipTC.raw); err != nil {
+			t.Fatalf("UseUpstreamProxy(%s): %v", ipTC.raw, err)
+		}
+		if ipPol.upstream.serverName != ipTC.want {
+			t.Fatalf("UseUpstreamProxy(%s) serverName = %q, want %q", ipTC.raw, ipPol.upstream.serverName, ipTC.want)
+		}
+	}
+
+	// 2. Verify end-to-end TLS handshake succeeds against a cert with DNS SAN xn--bcher-kva.example.
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: asciiHost},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		BasicConstraintsValid: true,
+		DNSNames:              []string{asciiHost},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaf, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := leaf.VerifyHostname(unicodeHost); err == nil {
+		t.Fatalf("expected raw Unicode name %q to fail VerifyHostname against %q SAN", unicodeHost, asciiHost)
+	}
+	if err := leaf.VerifyHostname(pol.upstream.serverName); err != nil {
+		t.Fatalf("normalized serverName %q failed VerifyHostname: %v", pol.upstream.serverName, err)
+	}
+
+	tlsCert := tls.Certificate{Certificate: [][]byte{der}, PrivateKey: priv}
+	o := &operatorProxy{scheme: "http"}
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{tlsCert}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() { defer c.Close(); o.handle(c) }()
+		}
+	}()
+
+	pool := x509.NewCertPool()
+	pool.AddCert(leaf)
+	echo := serveProxy(t, func(c net.Conn) { _, _ = io.Copy(c, c) }).String()
+	polLive, _ := captureTestPolicy(t)
+	polLive.Resolver = func(_ context.Context, host string) ([]netip.Addr, error) {
+		addrs := []netip.Addr{netip.MustParseAddr("198.51.100.10")}
+		return addrs, nil
+	}
+	if err := polLive.UseUpstreamProxy(context.Background(), "https://"+unicodeHost+":8443"); err != nil {
+		t.Fatal(err)
+	}
+	// Redirect the pinned dial address to the local TLS listener while preserving
+	// the normalized serverName populated by UseUpstreamProxy.
+	polLive.upstream.addr = netip.MustParseAddrPort(ln.Addr().String())
+	polLive.upstream.tlsConfig = &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}
+
+	pLive := NewEgressProxy(polLive)
+	tunnel, br, resp := connect(t, serveWire(t, pLive), echo)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("Unicode IDNA https CONNECT: %s", resp.Status)
+	}
+	echoes(t, tunnel, br)
 }

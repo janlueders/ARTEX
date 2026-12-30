@@ -315,7 +315,7 @@ func (s *Server) startBountyTask(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 409, "the global bounty task limit is full; wait for an existing research task to end")
 		return
 	}
-	s.launchTask(task, task.Name+" "+task.Goal, false)
+	s.launchTask(task, task.Name+" "+task.Goal, false, false)
 	writeJSON(w, 201, taskDTO(task, s.resolvedTaskStatus(task)))
 }
 

@@ -26,6 +26,7 @@ func dreamerUpgradeTask(t *testing.T, dsn string, through int) (*DB, *Task) {
 }
 
 func TestDreamerMigrationUpgradeReplayAndReopen(t *testing.T) {
+	t.Parallel()
 	dsn := scratchDSN(t, "dreamer_upgrade")
 	d, task := dreamerUpgradeTask(t, dsn, 31)
 	d.Close()
@@ -42,7 +43,7 @@ func TestDreamerMigrationUpgradeReplayAndReopen(t *testing.T) {
 	if ok, err := d.SaveDreamerBatch(t.Context(), task.ID, strings.Repeat("a", 64), payload); err != nil || !ok {
 		t.Fatal("save after upgrade", ok, err)
 	}
-	ddl := replayDreamerDDL(t, d, "0047_dreamer_candidates.sql")
+	ddl := replayDreamerDDL(t, d, "0032_dreamer_candidates.sql")
 	if _, err := d.Exec(`DROP INDEX task_dreamer_batches_page`); err != nil {
 		t.Fatal(err)
 	}

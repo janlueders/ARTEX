@@ -2,7 +2,7 @@
 
 import * as React from "react";
 
-import { useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
+import { type Query, useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangleIcon,
   ChevronRightIcon,
@@ -17,6 +17,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 
+import { ReadErrorNotice } from "@/components/read-error-notice";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -40,15 +41,16 @@ import { Textarea } from "@/components/ui/textarea";
 import { t } from "@/i18n";
 import { api } from "@/lib/api";
 import { formatShortDateTime } from "@/lib/format";
-import { isFreshRead, refreshQueries, writeQueryData } from "@/lib/query/client";
+import { refreshQueries, writeQueryData } from "@/lib/query/client";
+import { type ReadState, watchFreshRead } from "@/lib/query/fresh-read";
 import { queryKeys } from "@/lib/query/keys";
+import { retryToast, useReadState } from "@/lib/query/use-fresh-read";
 import type { MissingSkill, SkillItem } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
 import {
   type Creating,
   initialSkillsPageState,
-  type NewSkillForm,
   type PendingDelete,
   type Selected,
   skillsPageReducer,
@@ -219,18 +221,18 @@ function SkillsOverview({
                 key={s.name}
                 type="button"
                 onClick={() => onSelect(s.name)}
-                className="group flex w-full items-center gap-3 rounded-md px-2 py-1.5 text-left hover:bg-muted"
+                className="group flex w-full items-center gap-3 rounded-md px-2 py-1.5 text-start hover:bg-muted"
               >
                 <span className="w-40 shrink-0 truncate font-mono text-xs" title={s.name}>
                   {s.name}
                 </span>
                 <span className="relative h-2 flex-1 overflow-hidden rounded-full bg-muted">
                   <span
-                    className="absolute inset-y-0 left-0 rounded-full bg-primary/70"
+                    className="absolute inset-y-0 start-0 rounded-full bg-primary/70"
                     style={{ width: `${agg.topCalls > 0 ? (s.calls / agg.topCalls) * 100 : 0}%` }}
                   />
                 </span>
-                <span className="w-16 shrink-0 text-right text-xs tabular-nums text-muted-foreground">
+                <span className="w-16 shrink-0 text-end text-xs tabular-nums text-muted-foreground">
                   {t("{count} calls", { count: s.calls })}
                 </span>
               </button>
@@ -252,7 +254,7 @@ function SkillsOverview({
                   key={s.name}
                   type="button"
                   onClick={() => onSelect(s.name)}
-                  className="flex w-full items-center gap-2 rounded px-1.5 py-1 text-left hover:bg-muted"
+                  className="flex w-full items-center gap-2 rounded px-1.5 py-1 text-start hover:bg-muted"
                 >
                   <span className="min-w-0 flex-1 truncate font-mono text-xs" title={s.name}>
                     {s.name}
@@ -270,7 +272,7 @@ function SkillsOverview({
         <div className="space-y-2">
           <Label className="text-xs text-muted-foreground">
             {t("Unused skills")}
-            {agg.neverUsed.length > 0 && <span className="ml-1 font-normal"> ({agg.neverUsed.length})</span>}
+            {agg.neverUsed.length > 0 && <span className="ms-1 font-normal"> ({agg.neverUsed.length})</span>}
           </Label>
           {agg.neverUsed.length === 0 ? (
             <p className="text-muted-foreground text-xs">{t("All skills have been called.")}</p>
@@ -295,6 +297,16 @@ function SkillsOverview({
 }
 
 // ── Page ──────────────────────────────────────────────────────────────────
+const VISIBILITY_TOAST = "skill-visibility-failed";
+
+function readPending(query: { isError: boolean; error: Error | null; refetch: () => Promise<unknown> }) {
+  return query.isError ? (
+    <ReadErrorNotice error={query.error} onRetry={() => void query.refetch()} />
+  ) : (
+    <p className="text-xs text-muted-foreground">{t("Loading…")}</p>
+  );
+}
+
 export default function SkillsPage() {
   const [state, dispatch] = React.useReducer(skillsPageReducer, initialSkillsPageState);
   const { expanded, selected, editor, inlineCreate, newSkill, detailMcps, pendingDelete } = state;
@@ -321,19 +333,17 @@ export default function SkillsPage() {
   } = newSkillForm;
   const uploadRef = React.useRef<HTMLInputElement>(null);
 
-  const setSelected = (next: Selected | null) => dispatch({ type: "selected", selected: next });
-  const setPendingDelete = (next: PendingDelete) => dispatch({ type: "pendingDeleteChanged", pendingDelete: next });
-  const setNewField = (patch: Partial<NewSkillForm>) => dispatch({ type: "newSkillFieldChanged", patch });
-
   // ── Data ──────────────────────────────────────────────────────────────────
   const queryClient = useQueryClient();
-  const agents = useQuery({ queryKey: queryKeys.agents(), queryFn: api.agents }).data ?? [];
-  const mcpOptions = useQuery({ queryKey: queryKeys.mcpServers(), queryFn: api.mcpServers }).data ?? [];
-  // missing = skills invoked by name that do not exist (wanted but absent).
+  const agentsQuery = useQuery({ queryKey: queryKeys.agents(), queryFn: api.agents });
+  const agents = agentsQuery.data ?? [];
+  const mcpQuery = useQuery({ queryKey: queryKeys.mcpServers(), queryFn: api.mcpServers });
+  const mcpOptions = mcpQuery.data ?? [];
   const missing = useQuery({ queryKey: queryKeys.missingSkills(), queryFn: () => api.missingSkills() }).data ?? [];
   const skillsQuery = useQuery({ queryKey: queryKeys.skills(), queryFn: api.skills });
   const skills = skillsQuery.data ?? NO_SKILLS;
-  const skillsFresh = isFreshRead(skillsQuery);
+  const skillsRead = useReadState(queryKeys.skills());
+  const skillsFresh = skillsRead.fresh;
   const visibility = useQueries({
     queries: skills.map((s) => ({
       queryKey: queryKeys.skillVisibility(s.name),
@@ -341,13 +351,55 @@ export default function SkillsPage() {
     })),
     combine: (results) => Object.fromEntries(skills.map((s, i) => [s.name, results[i]?.data ?? []])),
   });
+  const [visibilityRead, setVisibilityRead] = React.useState<Record<string, ReadState>>({});
+  const [visibilityFailed, setVisibilityFailed] = React.useState<Record<string, string>>({});
+  React.useEffect(() => {
+    const watch = watchFreshRead(
+      queryClient,
+      queryKeys.skillVisibilityAll(),
+      {
+        onChange: (key, read) => {
+          const name = String(key[1]);
+          setVisibilityRead((current) => ({ ...current, [name]: read }));
+          if (read.fresh) {
+            setVisibilityFailed((current) => Object.fromEntries(Object.entries(current).filter(([k]) => k !== name)));
+          }
+        },
+        onFailed: (key, error) => setVisibilityFailed((current) => ({ ...current, [String(key[1])]: error.message })),
+      },
+      { exact: false },
+    );
+    return () => {
+      watch.stop();
+      toast.dismiss(VISIBILITY_TOAST);
+    };
+  }, [queryClient]);
+  const failedSkills = skills.filter((s) => visibilityFailed[s.name] !== undefined).map((s) => s.name);
+  const failedNames = failedSkills.join("\n");
+  const visibilityFailure = failedSkills.map((name) => `${name}: ${visibilityFailed[name]}`).join("; ");
+  React.useEffect(() => {
+    if (!visibilityFailure) {
+      toast.dismiss(VISIBILITY_TOAST);
+      return;
+    }
+    const failed = {
+      queryKey: queryKeys.skillVisibilityAll(),
+      predicate: (query: Query) => failedNames.split("\n").includes(String(query.queryKey[1])),
+    };
+    retryToast(VISIBILITY_TOAST, visibilityFailure, async () => {
+      await queryClient.cancelQueries(failed);
+      await queryClient.refetchQueries(failed);
+    });
+  }, [visibilityFailure, failedNames, queryClient]);
+  const canToggleVisibility = (skillName: string, on: boolean) =>
+    on ? !!visibilityRead[skillName]?.seen : !!visibilityRead[skillName]?.fresh && skillsFresh;
 
   // Call stats: counts/last-used come back with api.skills(); selecting a skill fetches its
-  // recent call details.
+  // recent call details. missing = skills invoked by name that do not exist (wanted but absent).
   const detailSkill = selected?.path === null ? selected.skill : null;
   const usageQuery = useQuery({
     queryKey: queryKeys.skillUsage(detailSkill ?? "", 20),
-    queryFn: () => api.skillUsage(detailSkill ?? "", 20).catch(() => []),
+    queryFn: () => api.skillUsage(detailSkill ?? "", 20),
     enabled: detailSkill !== null,
   });
   const usageCalls = usageQuery.data ?? [];
@@ -356,15 +408,10 @@ export default function SkillsPage() {
   const openFile = selected?.path != null ? { skill: selected.skill, path: selected.path } : null;
   const fileQuery = useQuery({
     queryKey: queryKeys.readSkillFile(openFile?.skill ?? "", openFile?.path ?? ""),
-    queryFn: () =>
-      api.readSkillFile(openFile?.skill ?? "", openFile?.path ?? "").catch((e: unknown) => {
-        toast.error(t("Failed to read the file"));
-        throw e;
-      }),
+    queryFn: () => api.readSkillFile(openFile?.skill ?? "", openFile?.path ?? ""),
     enabled: openFile !== null,
     gcTime: 0,
   });
-  const fileLoading = openFile !== null && fileQuery.isPending;
 
   const reload = () => {
     void refreshQueries(queryClient, { queryKey: queryKeys.skills() });
@@ -391,6 +438,10 @@ export default function SkillsPage() {
       reload();
     },
     onError: (e) => toast.error(t("Upload failed: {error}", { error: e.message })),
+    gcTime: 0,
+    onSettled: () => {
+      upload.reset();
+    },
   });
   function onUploadPick(e: React.ChangeEvent<HTMLInputElement>) {
     const f = e.target.files?.[0];
@@ -412,7 +463,8 @@ export default function SkillsPage() {
     dispatch({ type: "detailMcpsSet", mcps: sk?.mcps ?? [] });
   }, [selected, skills]);
 
-  const fileLoadedFor = React.useRef<Selected | null>(null);
+  const [fileLoadedFor, setFileLoadedFor] = React.useState<Selected | null>(null);
+  const fileLoading = openFile !== null && fileLoadedFor !== selected;
   const selectedAt = React.useRef(0);
   React.useEffect(() => {
     if (!selected || selected.path === null) {
@@ -427,10 +479,10 @@ export default function SkillsPage() {
   }, [selected, queryClient]);
   React.useEffect(() => {
     if (!selected || selected.path === null || fileQuery.data === undefined) return;
-    if (fileLoadedFor.current === selected || fileQuery.dataUpdatedAt < selectedAt.current) return;
-    fileLoadedFor.current = selected;
+    if (fileLoadedFor === selected || fileQuery.dataUpdatedAt < selectedAt.current) return;
+    setFileLoadedFor(selected);
     dispatch({ type: "fileLoaded", content: fileQuery.data });
-  }, [selected, fileQuery.data, fileQuery.dataUpdatedAt]);
+  }, [selected, fileQuery.data, fileQuery.dataUpdatedAt, fileLoadedFor]);
 
   // ── Inline create ─────────────────────────────────────────────────────────
   function startCreate(skill: string, inDir: string, kind: "file" | "dir") {
@@ -456,6 +508,8 @@ export default function SkillsPage() {
     }
     const c = creatingRef.current;
     const name = newEntryRef.current.trim();
+    creatingRef.current = null;
+    newEntryRef.current = "";
     dispatch({ type: "inlineCreateEnded" });
     if (!c || !name) return;
 
@@ -466,19 +520,22 @@ export default function SkillsPage() {
         toast.success(t("Folder created: {path}", { path: fullPath }));
         dispatch({ type: "pathExpanded", skill: c.skill, dirPath: fullPath });
       } else {
-        await api.writeSkillFile(c.skill, fullPath, "");
+        await api.createSkillFile(c.skill, fullPath);
         toast.success(t("File created: {path}", { path: fullPath }));
-        setSelected({ skill: c.skill, path: fullPath });
+        dispatch({ type: "selected", selected: { skill: c.skill, path: fullPath } });
         dispatch({ type: "pathExpanded", skill: c.skill, dirPath: c.inDir });
       }
-      reload();
     } catch (e) {
       toast.error(t("Create failed: {error}", { error: (e as Error).message }));
     }
+    // Also after a failure: a name that is taken may be missing in an outdated tree.
+    reload();
   }
 
   function cancelCreate() {
     cancelRef.current = true;
+    creatingRef.current = null;
+    newEntryRef.current = "";
     dispatch({ type: "inlineCreateEnded" });
   }
 
@@ -500,11 +557,11 @@ export default function SkillsPage() {
       reload();
     },
     onError: (e) => toast.error(t("Delete failed: {error}", { error: e.message })),
-    onSettled: () => setPendingDelete(null),
+    onSettled: () => dispatch({ type: "pendingDeleteChanged", pendingDelete: null }),
   });
 
   function runPendingDelete() {
-    if (pendingDelete) deletion.mutate(pendingDelete);
+    if (pendingDelete && skillsRead.seen) deletion.mutate(pendingDelete);
   }
 
   const fileSave = useMutation({
@@ -518,7 +575,7 @@ export default function SkillsPage() {
   });
 
   function saveFile() {
-    if (!selected || selected.path === null) return;
+    if (!selected || selected.path === null || fileLoadedFor !== selected) return;
     fileSave.mutate({ skill: selected.skill, path: selected.path, content: fileContent });
   }
 
@@ -539,6 +596,7 @@ export default function SkillsPage() {
 
   async function toggleVisibility(skillName: string, agentId: string, agentName: string) {
     const on = (visibility[skillName] ?? []).includes(agentId);
+    if (!canToggleVisibility(skillName, on)) return;
     try {
       await api.toggleSkillVisibility(agentId, skillName, !on);
       toast.success(
@@ -546,7 +604,7 @@ export default function SkillsPage() {
           ? t('Revoked visibility to "{name}"', { name: agentName })
           : t('Granted visibility to "{name}"', { name: agentName }),
       );
-      void writeQueryData(queryClient, queryKeys.skillVisibility(skillName), await api.skillVisibility(skillName));
+      void refreshQueries(queryClient, { queryKey: queryKeys.skillVisibility(skillName), exact: true });
     } catch (e) {
       toast.error(t("Operation failed: {error}", { error: (e as Error).message }));
     }
@@ -598,7 +656,11 @@ export default function SkillsPage() {
   // Defined as a plain function returning JSX so React never sees a new component type.
   function inlineInputJSX(indent: number) {
     return (
-      <div key="__inline_create__" className="flex items-center gap-1 py-0.5 pr-2" style={{ paddingLeft: indent }}>
+      <div
+        key="__inline_create__"
+        className="flex items-center gap-1 py-0.5 pe-2"
+        style={{ paddingInlineStart: indent }}
+      >
         {creating?.kind === "dir" ? (
           <FolderIcon className="size-3.5 shrink-0 text-amber-500" />
         ) : (
@@ -640,8 +702,8 @@ export default function SkillsPage() {
               role="treeitem"
               aria-expanded={open}
               tabIndex={0}
-              className="group relative flex cursor-pointer select-none items-center gap-1 rounded py-0.5 pr-1 text-sm hover:bg-muted"
-              style={{ paddingLeft: baseIndent }}
+              className="group relative flex cursor-pointer select-none items-center gap-1 rounded py-0.5 pe-1 text-sm hover:bg-muted"
+              style={{ paddingInlineStart: baseIndent }}
               onClick={() => dispatch({ type: "nodeToggled", key })}
               onKeyDown={(e) => {
                 if (e.target !== e.currentTarget || (e.key !== "Enter" && e.key !== " ")) return;
@@ -659,7 +721,7 @@ export default function SkillsPage() {
                 {node.name}
               </span>
               {/* Absolute so a long name can never push the actions out of view */}
-              <span className="absolute inset-y-0 right-1 hidden items-center gap-0.5 rounded bg-muted pl-1 group-hover:flex">
+              <span className="absolute inset-y-0 end-1 hidden items-center gap-0.5 rounded bg-muted ps-1 group-hover:flex">
                 <Button
                   size="icon"
                   variant="ghost"
@@ -691,7 +753,7 @@ export default function SkillsPage() {
                   title={t("Delete folder")}
                   onClick={(e) => {
                     e.stopPropagation();
-                    setPendingDelete({ kind: "dir", skill, path: node.path });
+                    dispatch({ type: "pendingDeleteChanged", pendingDelete: { kind: "dir", skill, path: node.path } });
                   }}
                 >
                   <Trash2Icon className="size-3 text-destructive" />
@@ -717,15 +779,15 @@ export default function SkillsPage() {
           aria-selected={isSelected}
           tabIndex={0}
           className={cn(
-            "group relative flex cursor-pointer select-none items-center gap-1 rounded py-0.5 pr-1 text-sm",
+            "group relative flex cursor-pointer select-none items-center gap-1 rounded py-0.5 pe-1 text-sm",
             isSelected ? "bg-accent text-accent-foreground" : "hover:bg-muted",
           )}
-          style={{ paddingLeft: baseIndent + 16 }}
-          onClick={() => setSelected({ skill, path: node.path })}
+          style={{ paddingInlineStart: baseIndent + 16 }}
+          onClick={() => dispatch({ type: "selected", selected: { skill, path: node.path } })}
           onKeyDown={(e) => {
             if (e.target !== e.currentTarget || (e.key !== "Enter" && e.key !== " ")) return;
             e.preventDefault();
-            setSelected({ skill, path: node.path });
+            dispatch({ type: "selected", selected: { skill, path: node.path } });
           }}
         >
           <FileTextIcon className="size-3.5 shrink-0 text-muted-foreground" />
@@ -734,7 +796,7 @@ export default function SkillsPage() {
           </span>
           <span
             className={cn(
-              "absolute inset-y-0 right-1 hidden items-center rounded pl-1 group-hover:flex",
+              "absolute inset-y-0 end-1 hidden items-center rounded ps-1 group-hover:flex",
               isSelected ? "bg-accent" : "bg-muted",
             )}
           >
@@ -745,7 +807,7 @@ export default function SkillsPage() {
               title={t("Delete file")}
               onClick={(e) => {
                 e.stopPropagation();
-                setPendingDelete({ kind: "file", skill, path: node.path });
+                dispatch({ type: "pendingDeleteChanged", pendingDelete: { kind: "file", skill, path: node.path } });
               }}
             >
               <Trash2Icon className="size-3 text-destructive" />
@@ -771,7 +833,7 @@ export default function SkillsPage() {
         {missing.length > 0 && (
           <Popover>
             <PopoverTrigger asChild>
-              <Button size="sm" variant="outline" className="ml-auto">
+              <Button size="sm" variant="outline" className="ms-auto">
                 <AlertTriangleIcon className="size-3.5 text-amber-500" />
                 {t("{count} missed calls", { count: missing.length })}
               </Button>
@@ -801,7 +863,7 @@ export default function SkillsPage() {
       </div>
       <div className="flex flex-1 overflow-hidden">
         {/* ── left file tree ── */}
-        <div className="flex w-64 shrink-0 flex-col border-r">
+        <div className="flex w-64 shrink-0 flex-col border-e">
           <div className="flex flex-col gap-2 border-b p-2">
             <Button
               size="sm"
@@ -854,13 +916,13 @@ export default function SkillsPage() {
                       )}
                       onClick={() => {
                         dispatch({ type: "nodeToggled", key: s.name });
-                        setSelected({ skill: s.name, path: null });
+                        dispatch({ type: "selected", selected: { skill: s.name, path: null } });
                       }}
                       onKeyDown={(e) => {
                         if (e.target !== e.currentTarget || (e.key !== "Enter" && e.key !== " ")) return;
                         e.preventDefault();
                         dispatch({ type: "nodeToggled", key: s.name });
-                        setSelected({ skill: s.name, path: null });
+                        dispatch({ type: "selected", selected: { skill: s.name, path: null } });
                       }}
                     >
                       <ChevronRightIcon
@@ -887,7 +949,7 @@ export default function SkillsPage() {
                       )}
                       <span
                         className={cn(
-                          "absolute inset-y-0 right-1 hidden items-center gap-0.5 rounded pl-1 group-hover:flex",
+                          "absolute inset-y-0 end-1 hidden items-center gap-0.5 rounded ps-1 group-hover:flex",
                           isSkillSelected ? "bg-accent" : "bg-muted",
                         )}
                       >
@@ -922,7 +984,7 @@ export default function SkillsPage() {
                           title={t("Delete skill")}
                           onClick={(e) => {
                             e.stopPropagation();
-                            setPendingDelete({ kind: "skill", skill: s.name });
+                            dispatch({ type: "pendingDeleteChanged", pendingDelete: { kind: "skill", skill: s.name } });
                           }}
                         >
                           <Trash2Icon className="size-3 text-destructive" />
@@ -941,10 +1003,14 @@ export default function SkillsPage() {
                 );
               })}
 
-              {skills.length === 0 && (
-                <p className="p-3 text-xs text-muted-foreground">
-                  {t('No skills yet — click "Create" to get started')}
-                </p>
+              {!skillsQuery.data ? (
+                <div className="p-3">{readPending(skillsQuery)}</div>
+              ) : (
+                skills.length === 0 && (
+                  <p className="p-3 text-xs text-muted-foreground">
+                    {t('No skills yet — click "Create" to get started')}
+                  </p>
+                )
               )}
             </div>
           </ScrollArea>
@@ -952,11 +1018,12 @@ export default function SkillsPage() {
 
         {/* ── right panel ── */}
         <div className="flex flex-1 flex-col overflow-auto p-4">
-          {!selected && (
+          {!selected && !skillsQuery.data && readPending(skillsQuery)}
+          {!selected && skillsQuery.data && (
             <SkillsOverview
               skills={skills}
               missing={missing}
-              onSelect={(name) => setSelected({ skill: name, path: null })}
+              onSelect={(name) => dispatch({ type: "selected", selected: { skill: name, path: null } })}
             />
           )}
 
@@ -1039,7 +1106,7 @@ export default function SkillsPage() {
                             <Badge variant="outline" className="font-normal">
                               {c.agent_key || "—"}
                             </Badge>
-                            <span className="ml-auto text-muted-foreground">
+                            <span className="ms-auto text-muted-foreground">
                               {c.task_id > 0
                                 ? t("Task #{id}", { id: c.task_id })
                                 : c.session_id
@@ -1050,6 +1117,8 @@ export default function SkillsPage() {
                         ))}
                       </div>
                     </div>
+                  ) : usageQuery.isError ? (
+                    <ReadErrorNotice error={usageQuery.error} onRetry={() => void usageQuery.refetch()} />
                   ) : (
                     <p className="text-xs text-muted-foreground">{t("No call records yet.")}</p>
                   )}
@@ -1060,12 +1129,14 @@ export default function SkillsPage() {
                   <div className="space-y-2">
                     <Label className="text-xs text-muted-foreground">
                       {t("Linked MCP")}
-                      <span className="ml-1 font-normal">
+                      <span className="ms-1 font-normal">
                         {" "}
                         {t("(tools are disclosed/unlocked only when the skill loads)")}
                       </span>
                     </Label>
-                    {mcpOptions.length === 0 ? (
+                    {!mcpQuery.data ? (
+                      readPending(mcpQuery)
+                    ) : mcpOptions.length === 0 ? (
                       <p className="text-xs text-muted-foreground">
                         {t('No MCP servers yet; add one on the "MCP" page.')}
                       </p>
@@ -1089,17 +1160,26 @@ export default function SkillsPage() {
                   <div className="space-y-2">
                     <Label className="text-xs text-muted-foreground">{t("Visibility (granted per agent)")}</Label>
                     <div className="space-y-2">
+                      {!agentsQuery.data && readPending(agentsQuery)}
                       {agents.map((a) => (
                         <div key={a.key} className="flex cursor-pointer items-center gap-2 text-sm">
                           <Checkbox
                             aria-label={a.name}
                             checked={(visibility[selectedSkill.name] ?? []).includes(a.id)}
+                            disabled={
+                              !canToggleVisibility(
+                                selectedSkill.name,
+                                (visibility[selectedSkill.name] ?? []).includes(a.id),
+                              )
+                            }
                             onCheckedChange={() => toggleVisibility(selectedSkill.name, a.id, a.name)}
                           />
                           {a.name}
                         </div>
                       ))}
-                      {agents.length === 0 && <span className="text-xs text-muted-foreground">{t("(no agents)")}</span>}
+                      {agentsQuery.data && agents.length === 0 && (
+                        <span className="text-xs text-muted-foreground">{t("(no agents)")}</span>
+                      )}
                     </div>
                   </div>
                 </div>
@@ -1113,12 +1193,17 @@ export default function SkillsPage() {
                 <span className="font-medium text-foreground">{selected.skill}</span>
                 <span>/</span>
                 <span className="font-mono">{selected.path}</span>
-                <Button size="sm" className="ml-auto" onClick={saveFile} disabled={!dirty || fileSave.isPending}>
+                <Button
+                  size="sm"
+                  className="ms-auto"
+                  onClick={saveFile}
+                  disabled={!dirty || fileLoading || fileSave.isPending}
+                >
                   {fileSave.isPending ? t("Saving…") : t("Save")}
                 </Button>
               </div>
               {fileLoading ? (
-                <p className="text-xs text-muted-foreground">{t("Loading…")}</p>
+                readPending(fileQuery)
               ) : (
                 <Textarea
                   className="flex-1 resize-none font-mono text-xs"
@@ -1135,7 +1220,7 @@ export default function SkillsPage() {
       <AlertDialog
         open={!!pendingDelete}
         onOpenChange={(o) => {
-          if (!o) setPendingDelete(null);
+          if (!o) dispatch({ type: "pendingDeleteChanged", pendingDelete: null });
         }}
       >
         <AlertDialogContent>
@@ -1158,7 +1243,7 @@ export default function SkillsPage() {
           <AlertDialogFooter>
             <AlertDialogCancel disabled={deletion.isPending}>{t("Cancel")}</AlertDialogCancel>
             <AlertDialogAction
-              disabled={deletion.isPending}
+              disabled={deletion.isPending || !skillsRead.seen}
               onClick={(e) => {
                 e.preventDefault();
                 runPendingDelete();
@@ -1182,7 +1267,7 @@ export default function SkillsPage() {
               <TabsTrigger value="mcp">
                 {t("Linked MCP")}
                 {newMcps.length > 0 && (
-                  <span className="ml-1.5 rounded-full bg-primary px-1.5 py-0.5 text-[10px] leading-none text-primary-foreground">
+                  <span className="ms-1.5 rounded-full bg-primary px-1.5 py-0.5 text-[10px] leading-none text-primary-foreground">
                     {newMcps.length}
                   </span>
                 )}
@@ -1190,7 +1275,7 @@ export default function SkillsPage() {
               <TabsTrigger value="visibility">
                 {t("Visibility")}
                 {newVisibility.length > 0 && (
-                  <span className="ml-1.5 rounded-full bg-primary px-1.5 py-0.5 text-[10px] leading-none text-primary-foreground">
+                  <span className="ms-1.5 rounded-full bg-primary px-1.5 py-0.5 text-[10px] leading-none text-primary-foreground">
                     {newVisibility.length}
                   </span>
                 )}
@@ -1210,7 +1295,7 @@ export default function SkillsPage() {
                   id="sk-name"
                   placeholder="sqli-deepdive"
                   value={newName}
-                  onChange={(e) => setNewField({ name: e.target.value })}
+                  onChange={(e) => dispatch({ type: "newSkillFieldChanged", patch: { name: e.target.value } })}
                 />
                 <p className="text-muted-foreground text-xs">
                   {t("Lowercase letters / digits / hyphens, 1–64 characters")}
@@ -1226,7 +1311,7 @@ export default function SkillsPage() {
                   className="resize-none"
                   placeholder={t("What this skill does and when to use it.")}
                   value={newDesc}
-                  onChange={(e) => setNewField({ desc: e.target.value })}
+                  onChange={(e) => dispatch({ type: "newSkillFieldChanged", patch: { desc: e.target.value } })}
                 />
               </div>
               <div className="grid grid-cols-2 gap-3">
@@ -1238,7 +1323,7 @@ export default function SkillsPage() {
                     id="sk-license"
                     placeholder={t("MIT / Proprietary")}
                     value={newLicense}
-                    onChange={(e) => setNewField({ license: e.target.value })}
+                    onChange={(e) => dispatch({ type: "newSkillFieldChanged", patch: { license: e.target.value } })}
                   />
                 </div>
                 <div className="grid gap-1.5">
@@ -1249,7 +1334,7 @@ export default function SkillsPage() {
                     id="sk-compatibility"
                     placeholder={t("Requires sqlmap, python3")}
                     value={newCompat}
-                    onChange={(e) => setNewField({ compat: e.target.value })}
+                    onChange={(e) => dispatch({ type: "newSkillFieldChanged", patch: { compat: e.target.value } })}
                   />
                 </div>
               </div>
@@ -1267,7 +1352,7 @@ export default function SkillsPage() {
                     "## How to run\n\n1. Probe for errors first\n2. Distinguish blind injection types\n\nScripts go in the scripts/ directory.",
                   )}
                   value={newInst}
-                  onChange={(e) => setNewField({ inst: e.target.value })}
+                  onChange={(e) => dispatch({ type: "newSkillFieldChanged", patch: { inst: e.target.value } })}
                 />
               </div>
             </TabsContent>
@@ -1277,7 +1362,9 @@ export default function SkillsPage() {
               <p className="mb-3 text-xs text-muted-foreground">
                 {t("The selected MCP's tools are disclosed and unlocked only when the skill loads.")}
               </p>
-              {mcpOptions.length === 0 ? (
+              {!mcpQuery.data ? (
+                readPending(mcpQuery)
+              ) : mcpOptions.length === 0 ? (
                 <p className="text-xs text-muted-foreground">{t('No MCP servers yet; add one on the "MCP" page.')}</p>
               ) : (
                 <div className="flex flex-col gap-2">
@@ -1300,7 +1387,9 @@ export default function SkillsPage() {
               <p className="mb-3 text-xs text-muted-foreground">
                 {t("The selected agents will see this skill once it is created.")}
               </p>
-              {agents.length === 0 ? (
+              {!agentsQuery.data ? (
+                readPending(agentsQuery)
+              ) : agents.length === 0 ? (
                 <p className="text-xs text-muted-foreground">{t("(no agents)")}</p>
               ) : (
                 <div className="flex flex-col gap-2">

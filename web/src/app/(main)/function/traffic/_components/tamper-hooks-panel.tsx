@@ -19,6 +19,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 
+import { ReadErrorNotice } from "@/components/read-error-notice";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import {
   AlertDialog,
@@ -53,9 +54,9 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { t } from "@/i18n";
 import { api } from "@/lib/api";
 import { formatShortDateTime } from "@/lib/format";
-import { isFreshRead, refreshQueries, writeQueryData } from "@/lib/query/client";
+import { refreshQueries, writeQueryData } from "@/lib/query/client";
 import { queryKeys } from "@/lib/query/keys";
-import { useQueryErrorToast } from "@/lib/query/use-query-error-toast";
+import { useReadState } from "@/lib/query/use-fresh-read";
 import {
   buildMatchers,
   DEFAULT_REQUEST_HOOK_SOURCE,
@@ -134,8 +135,9 @@ export function TamperHooksPanel({ recentExchanges = [] }: { recentExchanges?: T
   const hooks = hooksQuery.data?.hooks ?? [];
   const enabledByEnv = hooksQuery.data ? Boolean(hooksQuery.data.enabled_by_env) : true;
   const loading = hooksQuery.isFetching;
-  const hooksFresh = isFreshRead(hooksQuery);
-  const listError = hooksQuery.isFetching ? null : (hooksQuery.error?.message ?? null);
+  const hooksRead = useReadState(queryKeys.trafficHooks());
+  const hooksFresh = hooksRead.fresh;
+  const listError = hooksQuery.isFetching || !hooksQuery.data ? null : (hooksQuery.error?.message ?? null);
   const reloadHooks = () => refreshQueries(queryClient, { queryKey: queryKeys.trafficHooks() });
 
   const versionsQuery = useQuery({
@@ -146,7 +148,6 @@ export function TamperHooksPanel({ recentExchanges = [] }: { recentExchanges?: T
     gcTime: 0,
   });
   const versions = versionsQuery.data ?? [];
-  useQueryErrorToast(versionsQuery, (message) => message);
 
   const toggle = useMutation({
     mutationFn: ({ hook, next }: { hook: TamperHook; next: boolean }) => api.toggleTrafficHook(hook.id, next),
@@ -161,6 +162,15 @@ export function TamperHooksPanel({ recentExchanges = [] }: { recentExchanges?: T
     onError: (e) => toast.error(e.message),
   });
   const togglingId = toggle.isPending ? toggle.variables.hook.id : null;
+
+  const editorBase = React.useRef<EditorState | null>(null);
+  React.useEffect(() => {
+    const row = hooksQuery.data?.hooks?.find((h) => h.id === editorBase.current?.id);
+    if (!row || !editorBase.current) return;
+    dispatch({ type: "editorRebased", base: editorBase.current, next: editorFromHook(row) });
+    editorBase.current = editorFromHook(row);
+  }, [hooksQuery.data]);
+  const editReady = hooksFresh && !loading && !toggle.isPending;
 
   const save = useMutation({
     mutationFn: async (editor: EditorState) => {
@@ -188,15 +198,18 @@ export function TamperHooksPanel({ recentExchanges = [] }: { recentExchanges?: T
 
   const openEditor = (form: EditorState) => {
     if (!save.isPending) save.reset();
+    editorBase.current = form.mode === "edit" ? form : null;
     dispatch({ type: "editorOpened", form });
   };
   const closeEditor = () => {
     if (!save.isPending) save.reset();
+    editorBase.current = null;
     dispatch({ type: "editorClosed" });
   };
 
   const handleSave = () => {
-    if (editor) save.mutate(editor);
+    if (!editor || (editor.mode !== "create" && !editReady)) return;
+    save.mutate(editor);
   };
 
   const remove = useMutation({
@@ -210,7 +223,7 @@ export function TamperHooksPanel({ recentExchanges = [] }: { recentExchanges?: T
   });
 
   const handleDelete = () => {
-    if (deleteTarget) remove.mutate(deleteTarget);
+    if (deleteTarget && hooksRead.seen) remove.mutate(deleteTarget);
   };
 
   const rollback = useMutation({
@@ -368,7 +381,7 @@ export function TamperHooksPanel({ recentExchanges = [] }: { recentExchanges?: T
               <TableHead className="w-24">{t("Version")}</TableHead>
               <TableHead className="w-24">{t("Enabled")}</TableHead>
               <TableHead className="w-44">{t("Last error")}</TableHead>
-              <TableHead className="w-48 text-right">{t("Actions")}</TableHead>
+              <TableHead className="w-48 text-end">{t("Actions")}</TableHead>
             </TableRow>
           </TableHeader>
           <TableBody>
@@ -377,6 +390,12 @@ export function TamperHooksPanel({ recentExchanges = [] }: { recentExchanges?: T
                 <TableCell colSpan={7} className="py-10 text-center text-sm text-muted-foreground">
                   <Loader2Icon className="mx-auto mb-2 size-5 animate-spin" />
                   {t("Loading hooks…")}
+                </TableCell>
+              </TableRow>
+            ) : hooksQuery.isError && !hooksQuery.data ? (
+              <TableRow>
+                <TableCell colSpan={7} className="py-10">
+                  <ReadErrorNotice error={hooksQuery.error} onRetry={() => void hooksQuery.refetch()} />
                 </TableCell>
               </TableRow>
             ) : hooks.length === 0 ? (
@@ -402,7 +421,7 @@ export function TamperHooksPanel({ recentExchanges = [] }: { recentExchanges?: T
                   <TableCell>
                     <Switch
                       checked={hook.enabled}
-                      disabled={togglingId === hook.id}
+                      disabled={togglingId === hook.id || (!hook.enabled && !hooksFresh)}
                       aria-label={t("Toggle hook {name}", { name: hook.name })}
                       onCheckedChange={(checked) => toggle.mutate({ hook, next: checked })}
                     />
@@ -437,7 +456,7 @@ export function TamperHooksPanel({ recentExchanges = [] }: { recentExchanges?: T
                       </Badge>
                     )}
                   </TableCell>
-                  <TableCell className="text-right">
+                  <TableCell className="text-end">
                     <div className="flex items-center justify-end gap-1">
                       <Button
                         variant="ghost"
@@ -468,7 +487,7 @@ export function TamperHooksPanel({ recentExchanges = [] }: { recentExchanges?: T
                         title={t("Edit")}
                         aria-label={t("Edit")}
                         onClick={() => openEditor(editorFromHook(hook))}
-                        disabled={!hooksFresh}
+                        disabled={!editReady}
                       >
                         <PencilIcon className="size-3.5" />
                       </Button>
@@ -478,6 +497,7 @@ export function TamperHooksPanel({ recentExchanges = [] }: { recentExchanges?: T
                         title={t("Delete")}
                         aria-label={t("Delete")}
                         className="text-destructive hover:text-destructive"
+                        disabled={!hooksRead.seen}
                         onClick={() => dispatch({ type: "deleteRequested", hook })}
                       >
                         <Trash2Icon className="size-3.5" />
@@ -495,7 +515,7 @@ export function TamperHooksPanel({ recentExchanges = [] }: { recentExchanges?: T
       <Dialog
         open={editor !== null}
         onOpenChange={(open) => {
-          if (!open) closeEditor();
+          if (!open && !save.isPending) closeEditor();
         }}
       >
         <DialogContent className="max-h-[90vh] overflow-y-auto sm:max-w-3xl">
@@ -510,6 +530,9 @@ export function TamperHooksPanel({ recentExchanges = [] }: { recentExchanges?: T
 
           {editor && (
             <div className="space-y-4 py-2">
+              {editor.mode === "edit" && hooksQuery.isError && (
+                <ReadErrorNotice error={hooksQuery.error} onRetry={() => void hooksQuery.refetch()} />
+              )}
               {save.error && (
                 <Alert variant="destructive">
                   <AlertTriangleIcon className="size-4" />
@@ -748,7 +771,11 @@ export function TamperHooksPanel({ recentExchanges = [] }: { recentExchanges?: T
               <Button type="button" variant="outline" onClick={closeEditor} disabled={save.isPending}>
                 {t("Cancel")}
               </Button>
-              <Button type="button" onClick={handleSave} disabled={save.isPending}>
+              <Button
+                type="button"
+                onClick={handleSave}
+                disabled={save.isPending || (editor?.mode !== "create" && !editReady)}
+              >
                 {save.isPending && <Loader2Icon className="size-3.5 animate-spin" />}
                 {editor?.mode === "edit" ? t("Save changes") : t("Create hook")}
               </Button>
@@ -802,13 +829,18 @@ export function TamperHooksPanel({ recentExchanges = [] }: { recentExchanges?: T
           </SheetHeader>
 
           <div className="mt-4 space-y-3">
+            {versionsQuery.isError && (
+              <ReadErrorNotice error={versionsQuery.error} onRetry={() => void versionsQuery.refetch()} />
+            )}
             {versionsQuery.isPending ? (
               <div className="py-10 text-center text-sm text-muted-foreground">
                 <Loader2Icon className="mx-auto mb-2 size-5 animate-spin" />
                 {t("Loading versions…")}
               </div>
             ) : versions.length === 0 ? (
-              <div className="py-8 text-center text-sm text-muted-foreground">{t("No stored versions.")}</div>
+              versionsQuery.isSuccess && (
+                <div className="py-8 text-center text-sm text-muted-foreground">{t("No stored versions.")}</div>
+              )
             ) : (
               versions.map((v) => {
                 const isCurrent = versionsHook?.version === v.version;
@@ -895,7 +927,7 @@ export function TamperHooksPanel({ recentExchanges = [] }: { recentExchanges?: T
                 e.preventDefault();
                 handleRollback();
               }}
-              disabled={rollback.isPending}
+              disabled={rollback.isPending || !hooksFresh}
             >
               {rollback.isPending && <Loader2Icon className="size-3.5 animate-spin" />}
               {t("Rollback")}

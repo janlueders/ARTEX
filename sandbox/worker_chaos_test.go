@@ -2,10 +2,12 @@ package sandbox
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -16,16 +18,35 @@ func TestChaosWorkerKilledMidExec(t *testing.T) {
 	// container is already gone. The next request must get a new worker.
 	f := &fakeDocker{deleteCode: map[string]int{"worker-1": http.StatusNotFound}}
 	var creates atomic.Int32
+	var netMu sync.Mutex
+	createdNets := map[string]map[string]any{}
 	b := newFakeDockerBackend(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.Method + " " + r.URL.Path {
-		case "POST /containers/worker-1/exec":
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/containers/worker-1/exec":
 			_, _ = w.Write([]byte(`{"Id":"doomed"}`))
-		case "POST /exec/doomed/start":
+		case r.Method == http.MethodPost && r.URL.Path == "/exec/doomed/start":
 			// The daemon stays up but the worker exits after one of four bytes.
 			_, _ = w.Write([]byte{1, 0, 0, 0, 0, 0, 0, 4, 'x'})
-		case "POST /networks/create":
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/networks/"):
+			name := strings.TrimPrefix(r.URL.Path, "/networks/")
+			netMu.Lock()
+			spec, ok := createdNets[name]
+			netMu.Unlock()
+			if !ok {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(spec)
+		case r.Method == http.MethodPost && r.URL.Path == "/networks/create":
+			var spec map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&spec)
+			if name, _ := spec["Name"].(string); name != "" {
+				netMu.Lock()
+				createdNets[name] = spec
+				netMu.Unlock()
+			}
 			w.WriteHeader(http.StatusCreated)
-		case "POST /containers/create":
+		case r.Method == http.MethodPost && r.URL.Path == "/containers/create":
 			creates.Add(1)
 			_, _ = w.Write([]byte(`{"Id":"worker-2"}`))
 		default:
@@ -35,7 +56,7 @@ func TestChaosWorkerKilledMidExec(t *testing.T) {
 	b.cfg.WorkspaceRoot, b.cfg.AuditRoot = t.TempDir(), t.TempDir()
 	b.cfg.HostWorkspaceRoot, b.cfg.HostAuditRoot = b.cfg.WorkspaceRoot, b.cfg.AuditRoot
 	tc := seedTask(b, "t1", "worker-1", "proxy-1", "artex-task-t1")
-	tc.scopeHash = scopeFingerprint(nil, nil, nil, "")
+	tc.scopeHash = scopeFingerprint(nil, nil, nil)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	req := ExecRequest{Argv: []string{"true"}, TimeoutMS: 1000}
@@ -68,7 +89,7 @@ func TestChaosCancelDuringWorkerInspection(t *testing.T) {
 				f.ServeHTTP(w, r)
 			}))
 			tc := seedTask(b, "t1", "worker-1", "proxy-1", "artex-task-t1")
-			tc.scopeHash = scopeFingerprint(nil, nil, nil, "")
+			tc.scopeHash = scopeFingerprint(nil, nil, nil)
 			res, err := b.Exec(ctx, "t1", ExecRequest{Argv: []string{"true"}, TimeoutMS: 1000})
 			if !errors.Is(err, context.Canceled) || res.TimedOut {
 				t.Fatalf("lost cancellation during inspection: %+v, %v", res, err)

@@ -299,7 +299,7 @@ func (r *TrafficRecorder) MITMConnect(client net.Conn, host string, upstreamRaw 
 		total += int64(len(reqBody)) + int64(len(respBody))
 		r.logExchange(map[string]any{
 			"source":             "worker-mitm",
-			"host":                host,
+			"host":               host,
 			"method":             req.Method,
 			"url":                req.URL.String(),
 			"request_headers":    headerMap(req.Header),

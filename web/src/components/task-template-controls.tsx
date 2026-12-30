@@ -2,7 +2,6 @@
 
 import * as React from "react";
 
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { LibraryIcon, PlusIcon, SaveIcon, Settings2Icon, Trash2Icon } from "lucide-react";
 import { toast } from "sonner";
 
@@ -13,7 +12,6 @@ import {
 import {
   initialTaskTemplateManagerState,
   type TemplateDraft,
-  type TemplateEditor,
   type TemplateSeed,
   taskTemplateManagerReducer,
 } from "@/components/_state/task-template-manager.reducer";
@@ -46,14 +44,8 @@ import { Spinner } from "@/components/ui/spinner";
 import { Textarea } from "@/components/ui/textarea";
 import { t } from "@/i18n";
 import { api } from "@/lib/api";
-import { isFreshRead, writeQueryData } from "@/lib/query/client";
-import { queryKeys } from "@/lib/query/keys";
 import type { AssetInterceptRuleInput, TaskTemplate } from "@/lib/types";
 import { cn } from "@/lib/utils";
-
-type TemplateInput = Parameters<typeof api.createTaskTemplate>[0];
-
-const NO_TEMPLATES: TaskTemplate[] = [];
 
 export type TaskTemplateDrafts = {
   newDraft: TemplateDraft | null;
@@ -84,15 +76,18 @@ function TaskTemplateManager({
   const [state, dispatch] = React.useReducer(taskTemplateManagerReducer, initialTaskTemplateManagerState);
   const { selectedID, draft } = state.editor;
   const activeSeed = React.useRef("");
-  const { deleteOpen } = state;
+  const { categories, deleteOpen } = state;
+  const saving = state.requests.save.pending;
+  const deleting = state.requests.delete.pending;
   const wasOpen = React.useRef(false);
 
-  const categories =
-    useQuery({
-      queryKey: queryKeys.taskCategories(),
-      queryFn: api.taskCategories,
-      enabled: open,
-    }).data ?? [];
+  React.useEffect(() => {
+    if (!open) return;
+    api
+      .taskCategories()
+      .then((loaded) => dispatch({ type: "categoriesLoaded", categories: loaded }))
+      .catch(() => dispatch({ type: "categoriesLoaded", categories: [] }));
+  }, [open]);
 
   React.useEffect(() => {
     if (open && !wasOpen.current) {
@@ -141,49 +136,7 @@ function TaskTemplateManager({
     if (drafts.current.newDraft) dispatch({ type: "draftChanged", patch: drafts.current.newDraft });
   };
 
-  const saveMutation = useMutation({
-    mutationFn: ({
-      id,
-      input,
-    }: {
-      id: number | null;
-      input: TemplateInput;
-      submitted: TemplateEditor;
-      submittedSeed: string;
-    }) => (id == null ? api.createTaskTemplate(input) : api.updateTaskTemplate(id, input)),
-    onSuccess: (template, { id, submitted, submittedSeed }) => {
-      if (id == null) {
-        // A pending save must not clear a different or subsequently edited draft.
-        if (submittedSeed) {
-          if (drafts.current.seedDraft?.key === submittedSeed && drafts.current.seedDraft.draft === submitted.draft)
-            drafts.current.seedDraft = null;
-        } else if (drafts.current.newDraft === submitted.draft) drafts.current.newDraft = null;
-        onCreated(template);
-        dispatch({ type: "templateCreated", template, submitted });
-        toast.success(t("Template created"));
-      } else {
-        onUpdated(template);
-        dispatch({ type: "templateUpdated", template, submitted });
-        toast.success(t("Template updated"));
-      }
-    },
-    onError: (error) => toast.error(t("Save failed: {error}", { error: error.message })),
-  });
-
-  const removeMutation = useMutation({
-    mutationFn: (id: number) => api.deleteTaskTemplate(id),
-    onSuccess: (_, id) => {
-      onDeleted(id);
-      dispatch({ type: "templateDeleted", id, templates });
-      toast.success(t("Template deleted"));
-    },
-    onError: (error) => toast.error(t("Delete failed: {error}", { error: error.message })),
-  });
-
-  const saving = saveMutation.isPending;
-  const deleting = removeMutation.isPending;
-
-  function save() {
+  async function save() {
     const input = {
       name: draft.name.trim(),
       description: draft.description.trim(),
@@ -200,12 +153,45 @@ function TaskTemplateManager({
     const submitted = state.editor;
     const submittedSeed = activeSeed.current;
     stashDraft();
-    saveMutation.mutate({ id: selectedID, input, submitted, submittedSeed });
+    dispatch({ type: "request/started", key: "save" });
+    try {
+      if (selectedID == null) {
+        const created = await api.createTaskTemplate(input);
+        // A pending save must not clear a different or subsequently edited draft.
+        if (submittedSeed) {
+          if (drafts.current.seedDraft?.key === submittedSeed && drafts.current.seedDraft.draft === submitted.draft)
+            drafts.current.seedDraft = null;
+        } else if (drafts.current.newDraft === submitted.draft) drafts.current.newDraft = null;
+        onCreated(created);
+        dispatch({ type: "templateCreated", template: created, submitted });
+        toast.success(t("Template created"));
+      } else {
+        const updated = await api.updateTaskTemplate(selectedID, input);
+        onUpdated(updated);
+        dispatch({ type: "templateUpdated", template: updated, submitted });
+        toast.success(t("Template updated"));
+      }
+    } catch (error) {
+      toast.error(t("Save failed: {error}", { error: (error as Error).message }));
+    } finally {
+      dispatch({ type: "request/finished", key: "save" });
+    }
   }
 
-  function remove() {
+  async function remove() {
     if (selectedID == null) return;
-    removeMutation.mutate(selectedID);
+    const deletedID = selectedID;
+    dispatch({ type: "request/started", key: "delete" });
+    try {
+      await api.deleteTaskTemplate(deletedID);
+      onDeleted(deletedID);
+      dispatch({ type: "templateDeleted", id: deletedID, templates });
+      toast.success(t("Template deleted"));
+    } catch (error) {
+      toast.error(t("Delete failed: {error}", { error: (error as Error).message }));
+    } finally {
+      dispatch({ type: "request/finished", key: "delete" });
+    }
   }
 
   let saveLabel = saving ? t("Saving") : t("Save changes");
@@ -224,13 +210,13 @@ function TaskTemplateManager({
             </SheetDescription>
           </SheetHeader>
           <div className="grid min-h-0 overflow-y-auto lg:grid-cols-[15rem_minmax(0,1fr)] lg:overflow-hidden">
-            <div className="flex min-h-0 flex-col border-b p-3 lg:border-r lg:border-b-0">
+            <div className="flex min-h-0 flex-col border-b p-3 lg:border-e lg:border-b-0">
               <Button type="button" variant="outline" className="w-full" onClick={startNew}>
                 <PlusIcon data-icon="inline-start" />
                 {t("Create template")}
               </Button>
               <ScrollArea className="mt-2 max-h-44 lg:max-h-none lg:flex-1">
-                <div className="flex flex-col gap-1 pr-2">
+                <div className="flex flex-col gap-1 pe-2">
                   {templates.length === 0 && (
                     <p className="px-2 py-6 text-center text-muted-foreground text-sm">{t("No templates yet")}</p>
                   )}
@@ -239,7 +225,7 @@ function TaskTemplateManager({
                       key={template.id}
                       type="button"
                       className={cn(
-                        "min-w-0 rounded-md px-2.5 py-2 text-left transition-colors",
+                        "min-w-0 rounded-md px-2.5 py-2 text-start transition-colors",
                         selectedID === template.id ? "bg-accent text-accent-foreground" : "hover:bg-accent/50",
                       )}
                       onClick={() => selectTemplate(template)}
@@ -327,7 +313,7 @@ function TaskTemplateManager({
               <Button
                 type="button"
                 variant="destructive"
-                className="sm:mr-auto"
+                className="sm:me-auto"
                 onClick={() => dispatch({ type: "deleteOpenChanged", open: true })}
               >
                 <Trash2Icon data-icon="inline-start" />
@@ -337,7 +323,7 @@ function TaskTemplateManager({
             <Button type="button" variant="outline" onClick={() => changeOpen(false)}>
               {t("Close")}
             </Button>
-            <Button type="button" disabled={saving} onClick={save}>
+            <Button type="button" disabled={saving} onClick={() => void save()}>
               {saving ? <Spinner data-icon="inline-start" /> : <SaveIcon data-icon="inline-start" />}
               {saveLabel}
             </Button>
@@ -364,7 +350,7 @@ function TaskTemplateManager({
               disabled={deleting}
               onClick={(event) => {
                 event.preventDefault();
-                remove();
+                void remove();
               }}
             >
               {deleting && <Spinner data-icon="inline-start" />}
@@ -401,27 +387,25 @@ export function TaskTemplateControls({
   portalContainer,
 }: TaskTemplateControlsProps) {
   const [state, dispatch] = React.useReducer(taskTemplateControlsReducer, initialTaskTemplateControlsState);
+  const { items: templates, loading } = state.templates;
   const { inputValue: templateInputValue, pending: pendingTemplate } = state.picker;
   const { open: managerOpen, seed: managerSeed } = state.manager;
 
-  const queryClient = useQueryClient();
-  const templatesQuery = useQuery({
-    queryKey: queryKeys.taskTemplates(),
-    queryFn: () =>
-      api.taskTemplates().catch((error) => {
-        toast.error(t("Failed to load templates: {error}", { error: error.message }));
-        throw error;
-      }),
-  });
-  const templates = templatesQuery.data ?? NO_TEMPLATES;
-  const loading = templatesQuery.isPending;
-  const templatesFresh = isFreshRead(templatesQuery);
+  const loadTemplates = React.useCallback(async () => {
+    dispatch({ type: "list/loadStarted" });
+    try {
+      dispatch({ type: "list/loaded", items: await api.taskTemplates() });
+    } catch (error) {
+      dispatch({ type: "list/loaded", items: [] });
+      toast.error(t("Failed to load templates: {error}", { error: (error as Error).message }));
+    } finally {
+      dispatch({ type: "list/loadFinished" });
+    }
+  }, []);
 
-  const upsertTemplate = (template: TaskTemplate) =>
-    void writeQueryData<TaskTemplate[]>(queryClient, queryKeys.taskTemplates(), (items = []) => [
-      template,
-      ...items.filter((item) => item.id !== template.id),
-    ]);
+  React.useEffect(() => {
+    void loadTemplates();
+  }, [loadTemplates]);
 
   const selectedTemplate = React.useMemo(
     () => templates.find((template) => template.id === selectedTemplateID) ?? null,
@@ -455,9 +439,7 @@ export function TaskTemplateControls({
   };
 
   const deleteTemplate = (id: number) => {
-    void writeQueryData<TaskTemplate[]>(queryClient, queryKeys.taskTemplates(), (items) =>
-      items?.filter((template) => template.id !== id),
-    );
+    dispatch({ type: "templateRemoved", id });
     if (selectedTemplateID === id) onSelectedTemplateIDChange(null);
   };
 
@@ -474,7 +456,6 @@ export function TaskTemplateControls({
               type="button"
               variant="ghost"
               size="sm"
-              disabled={!templatesFresh}
               onClick={() => dispatch({ type: "managerOpened", seed: null })}
             >
               <Settings2Icon data-icon="inline-start" />
@@ -484,7 +465,7 @@ export function TaskTemplateControls({
               type="button"
               variant="ghost"
               size="sm"
-              disabled={!templatesFresh || !description.trim() || !goal.trim()}
+              disabled={!description.trim() || !goal.trim()}
               onClick={() =>
                 dispatch({
                   type: "managerOpened",
@@ -571,8 +552,8 @@ export function TaskTemplateControls({
         onOpenChange={(open) => dispatch({ type: "managerOpenChanged", open })}
         templates={templates}
         seed={managerSeed}
-        onCreated={upsertTemplate}
-        onUpdated={upsertTemplate}
+        onCreated={(template) => dispatch({ type: "templateUpserted", template })}
+        onUpdated={(template) => dispatch({ type: "templateUpserted", template })}
         onDeleted={deleteTemplate}
       />
     </>

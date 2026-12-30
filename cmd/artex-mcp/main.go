@@ -84,6 +84,12 @@ func openRuntime(dataDir, proxyAddr string, log *slog.Logger) (*runtime, error) 
 	if err != nil {
 		return nil, fmt.Errorf("open traffic store: %w", err)
 	}
+	// The headless proxy serves external tools that hold no panel or task
+	// credential. Loopback clients stay unauthenticated unless the operator
+	// asks otherwise; other peers are always refused.
+	if os.Getenv("ARTEX_RECORDING_PROXY_REQUIRE_AUTH") == "" {
+		tr.SetRequireAuth(false)
+	}
 	st, err := store.Open(filepath.Join(dataDir, "plugin.sqlite"))
 	if err != nil {
 		tr.Close()

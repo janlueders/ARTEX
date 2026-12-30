@@ -5,11 +5,14 @@ import test from "node:test";
 const reduce = (actions, state = initialInterceptCardState) => actions.reduce(interceptCardReducer, state);
 
 test("a resolved approval shows its decision; a pending one keeps the current decision", () => {
-  let s = reduce([{ type: "approvalLoaded", status: "timeout" }]);
-  assert.equal(s.approval.decided, "timeout");
+  let s = reduce([
+    { type: "approvalLoadFailed", error: "x" },
+    { type: "approvalLoaded", pending: { id: 1, status: "timeout" } },
+  ]);
+  assert.deepEqual([s.approval.decided, s.approval.statusError], ["timeout", ""]);
   s = reduce([
     { type: "decided", decision: "allowed" },
-    { type: "approvalLoaded", status: "pending" },
+    { type: "approvalLoaded", pending: { id: 1, status: "pending" } },
   ]);
   assert.equal(s.approval.decided, "allowed");
 });

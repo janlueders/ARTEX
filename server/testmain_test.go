@@ -50,6 +50,16 @@ func TestMain(m *testing.M) {
 	if err != nil {
 		os.Exit(run())
 	}
+	// The egress tests describe a task's own scope, so the built-in global
+	// allowlist is switched off in the test database.
+	if d, err := db.Open(dsn); err != nil {
+		log.Printf("testmain: global egress allowlist stays on: %v", err)
+	} else {
+		if err := d.SetSetting(settingGlobalEgressAllow, ""); err != nil {
+			log.Fatalf("disable global egress allowlist: %v", err)
+		}
+		d.Close()
+	}
 	conn, err := sql.Open("pgx", dsn)
 	if err != nil || conn.Ping() != nil {
 		os.Exit(run())

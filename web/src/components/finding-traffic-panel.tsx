@@ -54,13 +54,13 @@ export function FindingTrafficPanel({
   onChanged: () => void;
 }) {
   const [state, dispatch] = React.useReducer(findingTrafficPanelReducer, initialFindingTrafficPanelState);
-  const { binding: editing, role, note } = state.editor;
+  const { binding: editing, role, note, version: editVersion } = state.editor;
   const { adding, preview } = state;
   const queryClient = useQueryClient();
   const trafficKey = queryKeys.findingTraffic(findingId, contextTask);
   const trafficQuery = useQuery({ queryKey: trafficKey, queryFn: () => api.findingTraffic(findingId, contextTask) });
   const data = trafficQuery.data ?? null;
-  const error = trafficQuery.isError && !trafficQuery.isFetching ? trafficQuery.error.message : "";
+  const error = trafficQuery.isError ? trafficQuery.error.message : "";
   const reload = () => void refreshQueries(queryClient, { queryKey: trafficKey });
 
   const change = useMutation({
@@ -124,7 +124,7 @@ export function FindingTrafficPanel({
               </AlertDescription>
             </Alert>
           ) : null}
-          {!data ? (
+          {error && !data?.bindings.length ? null : !data ? (
             <Skeleton className="h-28 w-full" />
           ) : data.bindings.length === 0 ? (
             <Empty>
@@ -149,7 +149,7 @@ export function FindingTrafficPanel({
                 </div>
                 <Button
                   variant="link"
-                  className="h-auto justify-start p-0 text-left whitespace-normal"
+                  className="h-auto justify-start p-0 text-start whitespace-normal"
                   onClick={() => dispatch({ type: "previewChanged", id: b.id })}
                 >
                   <span className="break-all font-mono text-xs">{b.snapshot.url}</span>
@@ -169,7 +169,7 @@ export function FindingTrafficPanel({
                           variant="ghost"
                           size="sm"
                           disabled={busy}
-                          onClick={() => dispatch({ type: "editStarted", binding: b })}
+                          onClick={() => dispatch({ type: "editStarted", binding: b, version: data.version })}
                         >
                           {t("Edit note")}
                         </Button>
@@ -284,7 +284,7 @@ export function FindingTrafficPanel({
               onClick={() => {
                 if (editing && data)
                   change.mutate(() =>
-                    api.editFindingTraffic(findingId, editing.id, data.version, { role, note }, contextTask),
+                    api.editFindingTraffic(findingId, editing.id, editVersion, { role, note }, contextTask),
                   );
               }}
             >

@@ -20,7 +20,7 @@ import (
 func registerRecordingProxy(t *testing.T, proxyURL string) func() int {
 	t.Helper()
 	var pinned atomic.Int32
-	SetSandboxRecordingProxy(proxyURL, func(_ context.Context, local net.Addr, dial func(context.Context, string, string, func(context.Context, string, string) (net.Conn, error)) (net.Conn, error)) (func(), error) {
+	SetSandboxRecordingProxy(proxyURL, func(_ context.Context, local net.Addr, _ string, dial func(context.Context, string, string, func(context.Context, string, string) (net.Conn, error)) (net.Conn, error)) (func(), error) {
 		if local == nil || dial == nil {
 			t.Error("pin called without the connection's address or the checked dialer")
 		}
@@ -112,7 +112,7 @@ func TestSandboxDialerOpensOnlyTheRecordingProxyHop(t *testing.T) {
 	policyFn := func(context.Context) *sandbox.EgressPolicy { return pol }
 	ctx := context.Background()
 
-	conn, err := sandboxScopeDialContextDynamic("WebFetch", policyFn, nil, "", hop)(ctx, "tcp", addr)
+	conn, err := sandboxScopeDialContextDynamic("WebFetch", policyFn, hop, nil)(ctx, "tcp", addr)
 	if err != nil {
 		t.Fatalf("dial of the recording proxy refused: %v", err)
 	}
@@ -129,7 +129,7 @@ func TestSandboxDialerOpensOnlyTheRecordingProxyHop(t *testing.T) {
 		"metadata address":          {hop, "169.254.169.254:80"},
 		"other loopback, same port": {hop, net.JoinHostPort("127.0.0.2", port)},
 	} {
-		if c, err := sandboxScopeDialContextDynamic("WebFetch", policyFn, nil, "", tc.hop)(ctx, "tcp", tc.addr); err == nil {
+		if c, err := sandboxScopeDialContextDynamic("WebFetch", policyFn, tc.hop, nil)(ctx, "tcp", tc.addr); err == nil {
 			c.Close()
 			t.Errorf("%s: dial of %s allowed, want the egress policy refusal", name, tc.addr)
 		} else if !strings.Contains(err.Error(), "sandbox WebFetch blocked") {
@@ -137,7 +137,7 @@ func TestSandboxDialerOpensOnlyTheRecordingProxyHop(t *testing.T) {
 		}
 	}
 
-	if _, err := sandboxScopeDialContextDynamic("WebFetch", func(context.Context) *sandbox.EgressPolicy { return nil }, nil, "", hop)(ctx, "tcp", addr); err == nil ||
+	if _, err := sandboxScopeDialContextDynamic("WebFetch", func(context.Context) *sandbox.EgressPolicy { return nil }, hop, nil)(ctx, "tcp", addr); err == nil ||
 		!strings.Contains(err.Error(), "missing task egress policy") {
 		t.Fatalf("nil policy: err = %v, want a refusal before the hop", err)
 	}
@@ -147,17 +147,17 @@ func TestSandboxDialerOpensOnlyTheRecordingProxyHop(t *testing.T) {
 
 	// A pin that fails, or a pin withdrawn after the transport was built,
 	// refuses the hop: the proxy is never reached unpinned.
-	SetSandboxRecordingProxy("http://"+addr, func(context.Context, net.Addr, func(context.Context, string, string, func(context.Context, string, string) (net.Conn, error)) (net.Conn, error)) (func(), error) {
+	SetSandboxRecordingProxy("http://"+addr, func(context.Context, net.Addr, string, func(context.Context, string, string, func(context.Context, string, string) (net.Conn, error)) (net.Conn, error)) (func(), error) {
 		return nil, errors.New("no pin")
 	})
-	if c, err := sandboxScopeDialContextDynamic("WebFetch", policyFn, nil, "", hop)(ctx, "tcp", addr); err == nil || !strings.Contains(err.Error(), "sandbox WebFetch blocked") {
+	if c, err := sandboxScopeDialContextDynamic("WebFetch", policyFn, hop, nil)(ctx, "tcp", addr); err == nil || !strings.Contains(err.Error(), "sandbox WebFetch blocked") {
 		if c != nil {
 			c.Close()
 		}
 		t.Fatalf("failing pin: err = %v, want a sandbox refusal", err)
 	}
 	SetSandboxRecordingProxy("http://"+addr, nil)
-	if c, err := sandboxScopeDialContextDynamic("WebFetch", policyFn, nil, "", hop)(ctx, "tcp", addr); err == nil || !strings.Contains(err.Error(), "sandbox WebFetch blocked") {
+	if c, err := sandboxScopeDialContextDynamic("WebFetch", policyFn, hop, nil)(ctx, "tcp", addr); err == nil || !strings.Contains(err.Error(), "sandbox WebFetch blocked") {
 		if c != nil {
 			c.Close()
 		}

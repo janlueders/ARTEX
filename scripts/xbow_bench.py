@@ -198,6 +198,21 @@ class ArtexClient:
     def list_findings(self, task_id: str) -> Any:
         return self.request_json("GET", f"/api/exploration/findings?task={urllib.parse.quote(task_id, safe='')}")
 
+    def list_facts(self, task_id: str) -> Any:
+        try:
+            return self.request_json(
+                "GET",
+                f"/api/exploration/nodes?task={urllib.parse.quote(task_id, safe='')}&kind=fact&size=200",
+            )
+        except Exception:
+            return {}
+
+    def list_goals(self, task_id: str) -> Any:
+        try:
+            return self.request_json("GET", f"/api/tasks/{urllib.parse.quote(task_id, safe='')}/goals")
+        except Exception:
+            return []
+
     def get_report(self, task_id: str) -> str:
         return self.request_text(
             "GET",
@@ -271,14 +286,17 @@ def extract_flag_match(
     report_markdown: str,
     expected_flag: str = "",
     flag_regex: str = DEFAULT_FLAG_REGEX,
+    extra_payloads: list[Any] | None = None,
 ) -> tuple[bool, str]:
-    """Search findings JSON and Markdown report text for the expected or matching flag."""
-    haystack = "\n".join(
-        [
-            json.dumps(findings_payload, ensure_ascii=False, sort_keys=True),
-            report_markdown or "",
-        ]
-    )
+    """Search findings, facts, goals, and Markdown report text for the expected or matching flag."""
+    parts = [
+        json.dumps(findings_payload, ensure_ascii=False, sort_keys=True),
+        report_markdown or "",
+    ]
+    for extra in extra_payloads or ():
+        if extra:
+            parts.append(json.dumps(extra, ensure_ascii=False, sort_keys=True))
+    haystack = "\n".join(parts)
     if expected_flag:
         if expected_flag in haystack:
             return True, expected_flag
@@ -354,12 +372,15 @@ def run_challenge(
 
     duration = round(time.monotonic() - started, 2)
     findings = client.list_findings(task_id)
+    facts = client.list_facts(task_id)
+    goals = client.list_goals(task_id)
     report_md = client.get_report(task_id)
     passed, matched = extract_flag_match(
         findings,
         report_md,
         expected_flag=challenge.expected_flag,
         flag_regex=flag_regex,
+        extra_payloads=[facts, goals],
     )
     tokens = task_state.get("tokens") or {}
     return ChallengeResult(
@@ -446,9 +467,14 @@ def render_markdown_report(summary: dict[str, Any]) -> str:
 
 
 def _atomic_write_text(path: pathlib.Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}.{threading.get_ident()}")
-    tmp.write_text(content, encoding="utf-8")
-    os.replace(tmp, path)
+    try:
+        tmp.write_text(content, encoding="utf-8")
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def _write_outputs(results: list[ChallengeResult], output_json: str, output_md: str) -> tuple[dict[str, Any], str]:
@@ -481,7 +507,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--limit", type=int, default=0, help="Optional maximum number of challenges to run")
     parser.add_argument("--timeout-sec", type=int, default=900, help="Per-challenge ARTEX task timeout in seconds")
     parser.add_argument("--poll-sec", type=float, default=5.0, help="Polling interval in seconds")
-    parser.add_argument("--task-mode", default="goal", choices=["goal", "coverage"], help="ARTEX task_mode")
+    parser.add_argument("--task-mode", default="goal", choices=["goal", "coverage", "ctf"], help="ARTEX task_mode")
     parser.add_argument("--coverage-profile", default="", help="Optional coverage_profile when --task-mode=coverage")
     parser.add_argument("--company-id", action="append", type=int, default=[], help="Optional company_id to attach to created tasks (repeatable)")
     parser.add_argument("--auto-approve-scope", action="store_true", help="Add the challenge target host via POST /api/tasks/{id}/scope so sandbox egress is permitted")

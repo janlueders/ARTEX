@@ -5,6 +5,7 @@ import (
 	"iter"
 	"sync"
 
+	"github.com/Autumn-27/artex/llmpolicy"
 	"github.com/Autumn-27/artex/llmrec"
 	"github.com/Autumn-27/norma/llm"
 )
@@ -15,7 +16,7 @@ import (
 // OpenAI-compatible endpoints return finish_reason "content_filter", which Norma
 // passes through unmapped.
 func IsRefusalStop(stopReason string) bool {
-	return stopReason == "refusal" || stopReason == "content_filter"
+	return llmpolicy.IsRefusalStop(stopReason)
 }
 
 // stopTracker keeps the stop reason of the latest model call of one run. The

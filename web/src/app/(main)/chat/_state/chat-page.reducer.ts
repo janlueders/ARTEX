@@ -1,10 +1,26 @@
+import { createList, isListAction, type ListAction, type ListState, listReducer } from "@/lib/reducers/list";
+import {
+  createRequests,
+  isRequestAction,
+  type RequestAction,
+  type Requests,
+  requestReducer,
+} from "@/lib/reducers/request";
 import { isSelectionAction, type SelectionAction, selectionReducer } from "@/lib/reducers/selection";
 import { mergePatch, setSlice } from "@/lib/reducers/slice";
-import type { ChatAttachment, Conversation } from "@/lib/types";
+import type { Agent, ChatAttachment, Conversation, LLMProfile } from "@/lib/types";
 
 export const CONVERSATION_LIST_PAGE = 100;
 
-export type PendingHandoff = { input?: string; attachments?: ChatAttachment[] };
+export type ChatPageRequest = "bulkDelete";
+
+/** Unsent composer content of one conversation. */
+export type ComposerDraft = { input?: string; attachments?: ChatAttachment[] };
+
+export type ChatCatalog = {
+  agents: Agent[];
+  profiles: LLMProfile[];
+};
 
 export type ChatSidebar = {
   /** null = all agents. */
@@ -23,22 +39,28 @@ export type ChatRename = {
 };
 
 export type ChatPageState = {
+  catalog: ChatCatalog;
+  list: ListState<Conversation>;
   sidebar: ChatSidebar;
   rename: ChatRename;
   selectionMode: boolean;
   selection: Set<number>;
   bulkDeleteOpen: boolean;
-  /**
-   * Handoffs keyed by the new conversation id, consumed once by ChatView on mount
-   * (ids never repeat, so leftover entries are harmless).
-   */
-  pendingByConv: Record<number, PendingHandoff>;
+  requests: Requests<ChatPageRequest>;
+  /** Unsent composer content by conversation id; an empty composer has no entry. */
+  draftByConv: Record<number, ComposerDraft>;
 };
 
 export type ChatPageAction =
+  | ListAction<Conversation>
   | SelectionAction<number>
-  // The selected conversation lives in the URL (?c=); these keep the sidebar in step with it.
-  | { type: "conversationStarted"; conversation: Conversation; pending?: PendingHandoff }
+  | RequestAction<ChatPageRequest>
+  | { type: "catalogChanged"; patch: Partial<ChatCatalog> }
+  // The selected conversation lives in the URL (?c=); these keep the list in step with it.
+  | { type: "conversationStarted"; conversation: Conversation; pending?: ComposerDraft }
+  | { type: "draftChanged"; id: number; draft: ComposerDraft }
+  | { type: "sendFailed"; id: number; draft: ComposerDraft }
+  | { type: "attachmentsUploaded"; id: number; attachments: ChatAttachment[] }
   | { type: "conversationDeleted"; id: number }
   // sidebar
   | { type: "agentFilterChanged"; agentFilter: string | null }
@@ -56,12 +78,15 @@ export type ChatPageAction =
 
 export function initChatPageState(): ChatPageState {
   return {
+    catalog: { agents: [], profiles: [] },
+    list: createList(),
     sidebar: { agentFilter: null, visibleCount: CONVERSATION_LIST_PAGE, collapsedAgents: new Set() },
     rename: { id: null, text: "" },
     selectionMode: false,
     selection: new Set(),
     bulkDeleteOpen: false,
-    pendingByConv: {},
+    requests: createRequests<ChatPageRequest>(["bulkDelete"]),
+    draftByConv: {},
   };
 }
 
@@ -69,13 +94,14 @@ export function conversationIsPinned(conversation: Conversation): boolean {
   return conversation.pinned ?? Boolean(conversation.pinned_at);
 }
 
-// Inserts a just-created conversation above the first unpinned row so the pane can
-// switch to it before the next list poll reconciles titles etc.
-export function withStartedConversation(items: Conversation[], c: Conversation): Conversation[] {
-  if (items.some((item) => item.id === c.id)) return items;
-  const firstUnpinned = items.findIndex((item) => !conversationIsPinned(item));
-  const insertAt = firstUnpinned < 0 ? items.length : firstUnpinned;
-  return [...items.slice(0, insertAt), c, ...items.slice(insertAt)];
+function withoutDrafts(drafts: Record<number, ComposerDraft>, ids: Iterable<number>): Record<number, ComposerDraft> {
+  let next = drafts;
+  for (const id of ids) {
+    if (!(id in next)) continue;
+    if (next === drafts) next = { ...drafts };
+    delete next[id];
+  }
+  return next;
 }
 
 function withoutIds(selection: Set<number>, ids: Iterable<number>): Set<number> {
@@ -97,21 +123,70 @@ function changeAgentFilter(state: ChatPageState, agentFilter: string | null): Ch
 }
 
 export function chatPageReducer(state: ChatPageState, action: ChatPageAction): ChatPageState {
+  if (isListAction<Conversation>(action)) {
+    if (action.type === "list/loaded" && JSON.stringify(action.items) === JSON.stringify(state.list.items))
+      return state;
+    return setSlice(state, "list", listReducer(state.list, action));
+  }
   if (isSelectionAction<number>(action)) return setSlice(state, "selection", selectionReducer(state.selection, action));
+  if (isRequestAction<ChatPageRequest>(action)) {
+    return setSlice(state, "requests", requestReducer(state.requests, action));
+  }
   switch (action.type) {
+    case "catalogChanged":
+      return setSlice(state, "catalog", mergePatch(state.catalog, action.patch));
+
     case "conversationStarted": {
       const c = action.conversation;
       const next =
         state.sidebar.agentFilter !== null && state.sidebar.agentFilter !== c.agent_key
           ? changeAgentFilter(state, null)
           : state;
-      return {
-        ...next,
-        pendingByConv: action.pending ? { ...next.pendingByConv, [c.id]: action.pending } : next.pendingByConv,
-      };
+      // Insert the new conversation right away (above the first unpinned row) so the
+      // pane switches to it before the next list poll reconciles titles etc.
+      let list = next.list;
+      if (!list.items.some((item) => item.id === c.id)) {
+        const firstUnpinned = list.items.findIndex((item) => !conversationIsPinned(item));
+        const insertAt = firstUnpinned < 0 ? list.items.length : firstUnpinned;
+        const items = [...list.items.slice(0, insertAt), c, ...list.items.slice(insertAt)];
+        list = { ...list, items, total: list.total + 1 };
+      }
+      // A draft typed in the conversation since it was created is newer than `pending`.
+      const draftByConv =
+        action.pending && !(c.id in next.draftByConv)
+          ? { ...next.draftByConv, [c.id]: action.pending }
+          : next.draftByConv;
+      return { ...next, list, draftByConv };
     }
-    case "conversationDeleted":
-      return setSlice(state, "selection", withoutIds(state.selection, [action.id]));
+    case "draftChanged": {
+      const { input, attachments } = action.draft;
+      if (!input && !attachments?.length) {
+        return setSlice(state, "draftByConv", withoutDrafts(state.draftByConv, [action.id]));
+      }
+      const current = state.draftByConv[action.id];
+      if (current && current.input === input && current.attachments === attachments) return state;
+      return { ...state, draftByConv: { ...state.draftByConv, [action.id]: action.draft } };
+    }
+    case "sendFailed":
+      // The sending view may be gone: keep the content unless deleted or redrafted.
+      if (action.id in state.draftByConv || !state.list.items.some((c) => c.id === action.id)) return state;
+      return { ...state, draftByConv: { ...state.draftByConv, [action.id]: action.draft } };
+    case "attachmentsUploaded": {
+      // The uploading view may be gone: add the files to the draft it left behind.
+      if (!state.list.items.some((c) => c.id === action.id)) return state;
+      const current = state.draftByConv[action.id];
+      const kept = current?.attachments ?? [];
+      const added = action.attachments.filter((a) => !kept.some((k) => k.path === a.path));
+      if (!added.length) return state;
+      const draft = { ...current, attachments: [...kept, ...added] };
+      return { ...state, draftByConv: { ...state.draftByConv, [action.id]: draft } };
+    }
+    case "conversationDeleted": {
+      const selection = withoutIds(state.selection, [action.id]);
+      const draftByConv = withoutDrafts(state.draftByConv, [action.id]);
+      if (selection === state.selection && draftByConv === state.draftByConv) return state;
+      return { ...state, selection, draftByConv };
+    }
 
     case "agentFilterChanged":
       return changeAgentFilter(state, action.agentFilter);
@@ -150,6 +225,7 @@ export function chatPageReducer(state: ChatPageState, action: ChatPageAction): C
       return {
         ...state,
         selection: withoutIds(state.selection, action.deleted),
+        draftByConv: withoutDrafts(state.draftByConv, action.deleted),
         bulkDeleteOpen: false,
         selectionMode: action.allSucceeded ? false : state.selectionMode,
       };

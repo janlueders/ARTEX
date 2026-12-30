@@ -15,19 +15,18 @@ import (
 )
 
 // Tool RAG: a lexical PROJECTION of an agent's already-bound tool list. It runs in
-// AugmentTools after ToolResolve (binding + enabled filters), so it can never add
-// an unbound or disabled tool, never rewrites a description or schema, and never
-// reads the database. On for workers by default (see toolRAGEnabled).
+// AugmentTools after ToolResolve (binding + enabled filters), so it only ever
+// removes tools from that list: it cannot add an unbound or disabled tool, never
+// rewrites a description or schema, and never reads the database. Off by default.
 //
-// Tools the projection does not pick are DEFERRED, not dropped: their schemas are
-// withheld from each request but their names stay listed, and the agent can still
-// load and call any of them through the SDK's search/execute extra-tool pair. A
-// worker whose intent needs an unlikely tool therefore loses one extra turn, not
-// the capability.
+// Always kept, when the agent has them: the names in toolRAGCore, the SDK file and
+// shell tools, deferred tools (every MCP tool, custom tools marked deferred) and
+// every custom tool of the operator (OperatorTool). Only the other built-in tools
+// compete for the k places.
 
 const (
-	toolRAGEnv        = "ARTEX_TOOL_RAG"      // unset: workers only; "1"/"on": every agent; "0"/"off": none
-	toolRAGTopKEnv    = "ARTEX_TOOL_RAG_TOPK" // non-core tools kept; default toolRAGDefaultK
+	toolRAGEnv        = "ARTEX_TOOL_RAG"      // "1"/"true"/"on"/"yes" enables; anything else (incl. unset) = off
+	toolRAGTopKEnv    = "ARTEX_TOOL_RAG_TOPK" // how many of the other built-in tools stay; default toolRAGDefaultK
 	toolRAGDefaultK   = 12
 	toolRAGMinCatalog = 20 // smaller catalogs are passed through whole
 )
@@ -37,6 +36,23 @@ var toolRAGCore = map[string]bool{
 	"record_fact": true, "insert_assets": true, "report_finding": true, "list_findings": true,
 	"graph_overview": true, "node_detail": true, "add_intent": true, "steer_work": true,
 	"ask_operator": true, "prove_goal": true, "goal_met": true, "list_assets": true, "lease_status": true, "wait_for_lease": true, "task_brief": true,
+	// Execution tools: an intent can need any of them, whatever words it uses.
+	"Bash": true, "Read": true, "Write": true, "Edit": true, "Grep": true, "LS": true, "py_exec": true,
+	"shell_open": true, "shell_send": true, "shell_read": true, "shell_close": true, "shell_list": true,
+	"RawHTTP": true, "WebFetch": true, "Skill": true,
+}
+
+// OperatorTool marks a custom tool of the operator, which the projection never
+// hides. The marker must be the outermost wrapper when applyToolRAG runs.
+func OperatorTool(t actool.CoreTool) actool.CoreTool { return &operatorTool{CoreTool: t} }
+
+type operatorTool struct{ actool.CoreTool }
+
+// AcceptsRawInput forwards the wrapped tool's opt-out of the harness schema
+// check; the embedded interface alone would hide it.
+func (o *operatorTool) AcceptsRawInput() bool {
+	r, ok := o.CoreTool.(interface{ AcceptsRawInput() bool })
+	return ok && r.AcceptsRawInput()
 }
 
 type toolQueryKey struct{}
@@ -51,7 +67,7 @@ func WithToolQuery(ctx context.Context, q string) context.Context {
 // more relevant. It must be pure: no network, no database.
 type ToolScorer func(query string, tools []actool.CoreTool) ([]float64, error)
 
-// projectTools keeps the tools in keep (core / harness / deferred names) plus the
+// projectTools keeps the tools in keep (core / harness / deferred / custom names) plus the
 // k best-scoring other tools, preserving the input order. It falls back to the full
 // list (projected=false) on an empty query, a catalog under toolRAGMinCatalog, or a
 // scorer error.
@@ -158,11 +174,11 @@ func tokenize(s string) []string {
 }
 
 // toolRAGKeep: names never hidden by the projection — the core set, the harness
-// tools every agent relies on (file/shell tools, interactive shell, Skill
-// meta-tool), and deferred tools (schemas already withheld; dropping them would
-// desync the deferred block and the skill unlock gate).
+// tools every agent relies on (file/shell tools, interactive shell), and deferred
+// tools (schemas already withheld; dropping them would desync the deferred block
+// and the skill unlock gate). applyToolRAG adds the custom tools.
 func toolRAGKeep(deferred []string) map[string]bool {
-	keep := map[string]bool{"Skill": true}
+	keep := map[string]bool{}
 	for n := range toolRAGCore {
 		keep[n] = true
 	}
@@ -175,69 +191,41 @@ func toolRAGKeep(deferred []string) map[string]bool {
 	return keep
 }
 
-// toolRAGEnabled reports whether Tool RAG runs for an agent. Unset, it runs for
-// workers only: their per-intent queries vary anyway, while the planner's tool
-// list and deferred block must stay identical across rounds to keep its cached
-// prompt prefix. ARTEX_TOOL_RAG=1/on applies it to every agent with a query;
-// 0/off disables it everywhere.
-func toolRAGEnabled(agentKey string) bool {
-	v := strings.ToLower(strings.TrimSpace(os.Getenv(toolRAGEnv)))
-	switch v {
-	case "":
-		return agentKey == "worker"
+func toolRAGEnabled() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(toolRAGEnv))) {
 	case "1", "true", "on", "yes":
 		return true
 	}
 	return false
 }
 
-// applyToolRAG is the AugmentTools hook. It returns the tool list unchanged and
-// the names of the tools to defer (schema withheld, still callable via the
-// extra-tool pair). demoted is nil when the projection does not apply.
-func applyToolRAG(ctx context.Context, agentKey string, tools []actool.CoreTool, deferred []string, score ToolScorer) (out []actool.CoreTool, demoted []string) {
-	if !toolRAGEnabled(agentKey) {
-		return tools, nil
+// applyToolRAG is the AugmentTools hook. Off unless ARTEX_TOOL_RAG is enabled.
+func applyToolRAG(ctx context.Context, agentKey string, tools []actool.CoreTool, deferred []string, score ToolScorer) []actool.CoreTool {
+	if !toolRAGEnabled() {
+		return tools
 	}
 	k, kerr := strconv.Atoi(strings.TrimSpace(os.Getenv(toolRAGTopKEnv)))
 	if kerr != nil || k <= 0 {
 		k = toolRAGDefaultK
 	}
-	query, _ := ctx.Value(toolQueryKey{}).(string)
-	visible, projected, err := projectTools(query, tools, toolRAGKeep(deferred), k, score)
-	if err != nil {
-		slog.Warn("[tool-rag] scoring failed, using full catalog", "agent", agentKey, "tools", len(tools), "err", err)
-		return tools, nil
-	}
-	if !projected {
-		slog.Info("[tool-rag] using full catalog (empty query or under threshold)", "agent", agentKey, "tools", len(tools), "min_catalog", toolRAGMinCatalog)
-		return tools, nil
-	}
-	shown := make(map[string]bool, len(visible))
-	names := make([]string, len(visible))
-	for i, t := range visible {
-		shown[t.Name()] = true
-		names[i] = t.Name()
-	}
+	keep := toolRAGKeep(deferred)
 	for _, t := range tools {
-		if !shown[t.Name()] {
-			demoted = append(demoted, t.Name())
+		if _, ok := t.(*operatorTool); ok {
+			keep[t.Name()] = true
 		}
 	}
-	slog.Info("[tool-rag] selected tools", "agent", agentKey, "selected", len(visible), "deferred", len(demoted), "total", len(tools), "names", strings.Join(names, ", "))
-	return tools, demoted
-}
-
-// deferDemoted folds Tool RAG's demoted names into the agent's deferral wiring:
-// listed in the system-prompt block, schemas withheld, and unlocked so the
-// extra-tool executor accepts them without a skill gate.
-func deferDemoted(def DeferredInfo, demoted []string) DeferredInfo {
-	if len(demoted) == 0 {
-		return def
+	query, _ := ctx.Value(toolQueryKey{}).(string)
+	out, projected, err := projectTools(query, tools, keep, k, score)
+	if err != nil {
+		slog.Warn("[tool-rag] scoring failed, using full catalog", "agent", agentKey, "tools", len(tools), "err", err)
+	} else if !projected {
+		slog.Info("[tool-rag] using full catalog (empty query or under threshold)", "agent", agentKey, "tools", len(tools), "min_catalog", toolRAGMinCatalog)
+	} else {
+		names := make([]string, len(out))
+		for i, t := range out {
+			names[i] = t.Name()
+		}
+		slog.Info("[tool-rag] selected tools", "agent", agentKey, "selected", len(out), "total", len(tools), "names", strings.Join(names, ", "))
 	}
-	def.Deferred = append(append([]string(nil), def.Deferred...), demoted...)
-	def.GlobalNames = append(append([]string(nil), def.GlobalNames...), demoted...)
-	if def.Unlock != nil {
-		def.Unlock.Add(demoted...)
-	}
-	return def
+	return out
 }

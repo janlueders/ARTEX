@@ -17,7 +17,7 @@ func TestMCPRouteKeepsTheTaskDenyRules(t *testing.T) {
 	b := newDenyBackend(t, f)
 	rules := []DenyRule{{Kind: "exact_domain", Pattern: "admin.example.com"}, {Kind: "cidr", Pattern: "198.51.100.0/24"}}
 	wantEnv, _ := json.Marshal(rules)
-	if _, err := b.ensureTask(t.Context(), "t1", []string{"example.com"}, nil, rules, ""); err != nil {
+	if _, err := b.ensureTask(t.Context(), "t1", []string{"example.com"}, nil, rules); err != nil {
 		t.Fatal(err)
 	}
 	if got := f.denyEnvs(); !slices.Equal(got, []string{string(wantEnv)}) {
@@ -44,7 +44,7 @@ func TestMCPRouteKeepsTheTaskDenyRules(t *testing.T) {
 	if got := f.denyEnvs(); !slices.Equal(got, []string{string(wantEnv)}) {
 		t.Fatalf("after the MCP request the task's proxies were created with block rules %q, want the one proxy with %q", got, wantEnv)
 	}
-	if got, want := b.tasks["t1"].scopeHash, scopeFingerprint([]string{"example.com"}, nil, rules, ""); got != want {
+	if got, want := b.tasks["t1"].scopeHash, scopeFingerprint([]string{"example.com"}, nil, rules); got != want {
 		t.Fatalf("task policy fingerprint after the MCP request = %q, want %q", got, want)
 	}
 

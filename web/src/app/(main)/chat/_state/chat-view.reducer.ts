@@ -1,11 +1,20 @@
 import { mergeActivities } from "@/lib/activity-merge";
+import {
+  createRequests,
+  isRequestAction,
+  type RequestAction,
+  type Requests,
+  requestReducer,
+} from "@/lib/reducers/request";
 import { mergePatch, setSlice } from "@/lib/reducers/slice";
 import type { Activity, ChatAttachment } from "@/lib/types";
+
+export type ChatViewRequest = "send" | "stop" | "upload";
 
 export type ChatTranscript = {
   messages: Activity[];
   running: boolean;
-  historyLoaded: boolean;
+  initialHistory: "pending" | "loaded" | "failed";
   hasMore: boolean;
 };
 
@@ -18,11 +27,13 @@ export type ChatComposer = {
 export type ChatViewState = {
   transcript: ChatTranscript;
   composer: ChatComposer;
+  requests: Requests<ChatViewRequest>;
 };
 
 export type ChatViewInitial = { input?: string; attachments?: ChatAttachment[] } | undefined;
 
 export type ChatViewAction =
+  | RequestAction<ChatViewRequest>
   // transcript
   | { type: "conversationReset" }
   | { type: "latestHistoryLoaded"; items: Activity[]; hasMore: boolean; running: boolean }
@@ -39,8 +50,9 @@ export type ChatViewAction =
 
 export function initChatViewState(initial: ChatViewInitial): ChatViewState {
   return {
-    transcript: { messages: [], running: false, historyLoaded: false, hasMore: false },
+    transcript: { messages: [], running: false, initialHistory: "pending", hasMore: false },
     composer: { input: initial?.input ?? "", attachments: initial?.attachments ?? [] },
+    requests: createRequests<ChatViewRequest>(["send", "stop", "upload"]),
   };
 }
 
@@ -49,11 +61,14 @@ function patchTranscript(state: ChatViewState, patch: Partial<ChatTranscript>): 
 }
 
 export function chatViewReducer(state: ChatViewState, action: ChatViewAction): ChatViewState {
+  if (isRequestAction<ChatViewRequest>(action)) {
+    return setSlice(state, "requests", requestReducer(state.requests, action));
+  }
   switch (action.type) {
     case "conversationReset": {
-      const { messages, running, historyLoaded, hasMore } = state.transcript;
-      if (!messages.length && !running && !historyLoaded && !hasMore) return state;
-      return patchTranscript(state, { messages: [], running: false, historyLoaded: false, hasMore: false });
+      const { messages, running, initialHistory, hasMore } = state.transcript;
+      if (!messages.length && !running && initialHistory === "pending" && !hasMore) return state;
+      return patchTranscript(state, { messages: [], running: false, initialHistory: "pending", hasMore: false });
     }
     case "latestHistoryLoaded":
       // Live messages polled meanwhile win over the history page; a turn seen running stays running.
@@ -61,11 +76,11 @@ export function chatViewReducer(state: ChatViewState, action: ChatViewAction): C
         messages: mergeActivities(action.items, state.transcript.messages),
         hasMore: action.hasMore,
         running: state.transcript.running || action.running,
-        historyLoaded: true,
+        initialHistory: "loaded",
       });
     case "latestHistoryFailed":
-      if (state.transcript.historyLoaded) return state;
-      return patchTranscript(state, { historyLoaded: true });
+      if (state.transcript.initialHistory !== "pending") return state;
+      return patchTranscript(state, { initialHistory: "failed" });
     case "olderHistoryMerged":
       if (!action.items.length && action.hasMore === state.transcript.hasMore) return state;
       return patchTranscript(state, {
@@ -103,7 +118,11 @@ export function chatViewReducer(state: ChatViewState, action: ChatViewAction): C
       };
     case "messageSendStarted":
       // The composer is cleared eagerly; a failed send restores it.
-      return { ...state, composer: { input: "", attachments: [] } };
+      return {
+        ...state,
+        composer: { input: "", attachments: [] },
+        requests: requestReducer<ChatViewRequest>(state.requests, { type: "request/started", key: "send" }),
+      };
     case "messageSendFailed":
       return { ...state, composer: { input: action.input, attachments: action.attachments } };
   }

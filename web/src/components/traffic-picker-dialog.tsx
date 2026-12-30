@@ -10,6 +10,7 @@ import {
   PAGE_SIZE,
   trafficPickerReducer,
 } from "@/components/_state/traffic-picker-dialog.reducer";
+import { ReadErrorNotice } from "@/components/read-error-notice";
 import { CapturedTrafficViewer } from "@/components/traffic-evidence-viewer";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
@@ -67,9 +68,11 @@ export function TrafficPickerDialog({
   });
   const busy = save.isPending;
   const { reset: resetSave } = save;
+  const saveStatus = React.useRef(save.status);
+  saveStatus.current = save.status;
   const [requested, setRequested] = React.useState<{ page: number; host: string; method: string; query: string }>();
   React.useEffect(() => {
-    resetSave();
+    if (saveStatus.current === "error") resetSave();
     const timer = setTimeout(() => setRequested({ page, host, method, query }), 250);
     return () => clearTimeout(timer);
   }, [page, host, method, query, resetSave]);
@@ -94,7 +97,8 @@ export function TrafficPickerDialog({
     requested.host !== host ||
     requested.method !== method ||
     requested.query !== query;
-  const error = busy ? "" : save.error?.message || (!loading && trafficQuery.isError ? trafficQuery.error.message : "");
+  const readFailed = !loading && trafficQuery.isError;
+  const error = busy ? "" : save.error?.message || "";
 
   const selectable = rows.filter((e) => !alreadyBound.has(e.id));
 
@@ -158,6 +162,7 @@ export function TrafficPickerDialog({
               <AlertDescription>{error}</AlertDescription>
             </Alert>
           ) : null}
+          {readFailed && <ReadErrorNotice error={trafficQuery.error} onRetry={() => void trafficQuery.refetch()} />}
           <div className="max-h-[45vh] overflow-auto rounded-md border" aria-busy={loading}>
             <Table>
               <TableHeader>
@@ -212,7 +217,7 @@ export function TrafficPickerDialog({
                     </TableCell>
                   </TableRow>
                 ))}
-                {!rows.length ? (
+                {!rows.length && !readFailed ? (
                   <TableRow>
                     <TableCell colSpan={5} className="py-8 text-center">
                       {loading ? t("Loading…") : t("No matching traffic")}

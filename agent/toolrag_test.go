@@ -43,6 +43,7 @@ func ragNames(tools []actool.CoreTool) (out []string) {
 const ragQuery = "Find SQL injection in the web login form"
 
 func TestToolRAGRanksInjectionAboveScan(t *testing.T) {
+	t.Parallel()
 	ranked, err := rankTools(ragQuery, ragCatalog(5), bm25Score)
 	if err != nil {
 		t.Fatal(err)
@@ -57,6 +58,7 @@ func TestToolRAGRanksInjectionAboveScan(t *testing.T) {
 }
 
 func TestToolRAGCoreKeptAndKRespected(t *testing.T) {
+	t.Parallel()
 	keep := toolRAGKeep(nil)
 	for _, k := range []int{1, 3} {
 		out, projected, err := projectTools(ragQuery, ragCatalog(25), keep, k, bm25Score)
@@ -102,70 +104,19 @@ func TestToolRAGNeverSelectsUnboundOrDisabled(t *testing.T) {
 		return out
 	})
 	base := append(ragCatalog(25), ragTool("sql_injection_exploit", "Exploit SQL injection in web login form", "url"))
-	out, def, cleanup := AugmentTools(WithToolQuery(t.Context(), ragQuery), "worker", base)
+	out, _, cleanup := AugmentTools(WithToolQuery(t.Context(), ragQuery), "worker", base)
 	defer cleanup()
 	n := ragNames(out)
-	if slices.Contains(n, "sql_injection_exploit") || slices.Contains(def.Deferred, "sql_injection_exploit") {
-		t.Fatalf("unbound tool reachable: tools=%v deferred=%v", n, def.Deferred)
+	if slices.Contains(n, "sql_injection_exploit") {
+		t.Fatalf("unbound tool selected: %v", n)
 	}
-	var visible []string
-	for _, name := range n {
-		if !slices.Contains(def.Deferred, name) {
-			visible = append(visible, name)
-		}
-	}
-	if len(visible) != 4 || !slices.Contains(visible, "sqli_probe") {
-		t.Fatalf("visible %v, want 2 core + top 2", visible)
-	}
-	// Unpicked bound tools stay registered and deferred, so the agent can still
-	// load them through the extra-tool pair instead of losing them.
-	if len(out) != 25 || len(def.Deferred) != 21 || !slices.Equal(def.GlobalNames, def.Deferred) {
-		t.Fatalf("tools=%d deferred=%d global=%d, want 25/21/21", len(out), len(def.Deferred), len(def.GlobalNames))
-	}
-}
-
-func TestToolRAGDefaultWorkersOnlyWithOverrides(t *testing.T) {
-	for _, tc := range []struct {
-		env, agent string
-		want       bool
-	}{
-		{"", "worker", true}, {"", "planner", false}, {"", "chat", false},
-		{"on", "planner", true}, {"1", "worker", true},
-		{"0", "worker", false}, {"off", "planner", false}, {" False ", "worker", false},
-	} {
-		t.Setenv(toolRAGEnv, tc.env)
-		if got := toolRAGEnabled(tc.agent); got != tc.want {
-			t.Fatalf("ARTEX_TOOL_RAG=%q agent=%s: enabled=%v, want %v", tc.env, tc.agent, got, tc.want)
-		}
-	}
-}
-
-func TestToolRAGOffKeepsEveryToolVisible(t *testing.T) {
-	t.Setenv(toolRAGEnv, "0")
-	in := ragCatalog(25)
-	out, demoted := applyToolRAG(WithToolQuery(t.Context(), ragQuery), "worker", in, nil, bm25Score)
-	if demoted != nil || !slices.Equal(ragNames(out), ragNames(in)) {
-		t.Fatalf("off: demoted=%v out=%v", demoted, ragNames(out))
-	}
-}
-
-func TestDeferDemotedUnlocksAndKeepsExisting(t *testing.T) {
-	unlock := actool.NewUnlockSet("mcp__srv__crawl")
-	def := DeferredInfo{Deferred: []string{"mcp__srv__crawl", "mcp__srv__gated"}, GlobalNames: []string{"mcp__srv__crawl"}, Unlock: unlock}
-	got := deferDemoted(def, []string{"port_scan"})
-	if !slices.Equal(got.Deferred, []string{"mcp__srv__crawl", "mcp__srv__gated", "port_scan"}) ||
-		!slices.Equal(got.GlobalNames, []string{"mcp__srv__crawl", "port_scan"}) {
-		t.Fatalf("deferred=%v global=%v", got.Deferred, got.GlobalNames)
-	}
-	if !unlock.Has("port_scan") || unlock.Has("mcp__srv__gated") {
-		t.Fatalf("unlock set = %v, want port_scan added and the skill-gated tool still locked", unlock.List())
-	}
-	if !slices.Equal(def.Deferred, []string{"mcp__srv__crawl", "mcp__srv__gated"}) {
-		t.Fatalf("input slice mutated: %v", def.Deferred)
+	if len(out) != 4 || !slices.Contains(n, "sqli_probe") {
+		t.Fatalf("got %v, want 2 core + top 2", n)
 	}
 }
 
 func TestToolRAGFallbacks(t *testing.T) {
+	t.Parallel()
 	keep := toolRAGKeep(nil)
 	failing := func(string, []actool.CoreTool) ([]float64, error) { return nil, errors.New("boom") }
 	for name, c := range map[string]struct {
@@ -182,6 +133,7 @@ func TestToolRAGFallbacks(t *testing.T) {
 }
 
 func TestToolRAGDeterministic(t *testing.T) {
+	t.Parallel()
 	keep := toolRAGKeep(nil)
 	// "zzz" matches nothing: every candidate ties at 0 and the name tie-break decides.
 	for _, q := range []string{ragQuery, "zzz"} {
@@ -199,9 +151,65 @@ func TestToolRAGDeterministic(t *testing.T) {
 	}
 }
 
+// With k=1 the best match takes the only free place, so every other tool that
+// stays is there because it is protected. The unmarked twin of the custom tool
+// and the fillers show that an unprotected tool of the same list goes.
+func TestToolRAGKeepsExecutionAndOperatorTools(t *testing.T) {
+	oldResolve, oldAugment, oldPolicy := ToolResolve(), ToolAugment(), FindingTrafficBindingEnabled()
+	t.Cleanup(func() {
+		SetToolResolve(oldResolve)
+		SetToolAugment(oldAugment)
+		SetFindingTrafficBindingEnabled(oldPolicy)
+	})
+	SetToolAugment(nil)
+	SetToolResolve(nil)
+	SetFindingTrafficBindingEnabled(nil)
+	t.Setenv(toolRAGTopKEnv, "1")
+
+	want := []string{
+		"Bash", "Read", "Write", "Edit", "Grep", "LS", "py_exec",
+		"shell_open", "shell_send", "shell_read", "shell_close", "shell_list",
+		"RawHTTP", "WebFetch", "Skill",
+	}
+	base := ragCatalog(25)
+	for _, name := range want {
+		base = append(base, ragTool(name, "Unrelated helper"))
+	}
+	raw := actool.Build(actool.Spec{Name: "acme_raw", Description: "Unrelated helper", Schema: map[string]any{"type": "object"}, RawInput: true})
+	base = append(base, OperatorTool(ragTool("acme_scan", "Unrelated helper")), OperatorTool(raw), ragTool("acme_twin", "Unrelated helper"))
+	want = append(want, "acme_scan", "acme_raw", "record_fact", "list_assets", "sqli_probe")
+
+	run := func(env string) []actool.CoreTool {
+		t.Setenv(toolRAGEnv, env)
+		out, _, cleanup := AugmentTools(WithToolQuery(t.Context(), ragQuery), "worker", base)
+		cleanup()
+		return out
+	}
+	for _, off := range []string{"", "off"} {
+		if out := run(off); len(out) != len(base) {
+			t.Fatalf("%s=%q: %d of %d tools left, want all", toolRAGEnv, off, len(out), len(base))
+		}
+	}
+	out := run("on")
+	got := ragNames(out)
+	slices.Sort(got)
+	slices.Sort(want)
+	if !slices.Equal(got, want) {
+		t.Fatalf("got  %v\nwant %v", got, want)
+	}
+	// The marker must not hide the opt-out of the harness schema check.
+	for _, tool := range out {
+		r, ok := tool.(interface{ AcceptsRawInput() bool })
+		if accepts := ok && r.AcceptsRawInput(); accepts != (tool.Name() == "acme_raw") {
+			t.Errorf("%s: AcceptsRawInput = %v", tool.Name(), accepts)
+		}
+	}
+}
+
 // Pins the keep set beyond the core list: harness tools, Skill and deferred names
 // are never hidden, even when the query matches something else.
 func TestToolRAGKeepsHarnessSkillAndDeferred(t *testing.T) {
+	t.Parallel()
 	in := append(ragCatalog(15), actool.DefaultTools()...)
 	in = append(in, ragTool("Skill", "Load a skill"), ragTool("mcp__srv__crawl", "Crawl pages"))
 	out, projected, err := projectTools(ragQuery, in, toolRAGKeep([]string{"mcp__srv__crawl"}), 1, bm25Score)

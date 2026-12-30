@@ -85,6 +85,7 @@ func sendTestDepsWithProxy(t *testing.T) (Deps, string) {
 	t.Helper()
 	dir := t.TempDir()
 	tr, proxyAddr := startLiveProxy(t, dir)
+	tr.SetRequireAuth(false) // as artex-mcp does
 	st, err := store.Open(filepath.Join(dir, "plugin.sqlite"))
 	if err != nil {
 		t.Fatal(err)

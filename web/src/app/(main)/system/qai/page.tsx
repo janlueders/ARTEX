@@ -650,7 +650,7 @@ export default function QUARTEXPage() {
                     {t("Test result")}: {presetResult.preset.title}
                   </span>
                   <Badge variant="outline" className="text-emerald-500">
-                    <CheckCircle2Icon className="mr-1 size-3" /> {presetResult.simulator_used ?? t("Simulator")}
+                    <CheckCircle2Icon className="me-1 size-3" /> {presetResult.simulator_used ?? t("Simulator")}
                   </Badge>
                 </CardTitle>
               </CardHeader>
@@ -688,7 +688,7 @@ export default function QUARTEXPage() {
                       <TableCell className="font-mono text-xs">{sdk.vendor}</TableCell>
                       <TableCell>{sdkStatusBadge(sdk)}</TableCell>
                       <TableCell className="max-w-xs truncate font-mono text-xs">{sdk.install_cmd}</TableCell>
-                      <TableCell className="text-right">
+                      <TableCell className="text-end">
                         <Button size="sm" variant="outline" onClick={() => void installSDK(sdk.id)} disabled={busy}>
                           <DownloadIcon className="size-3" /> {t("Install & Configure")}
                         </Button>

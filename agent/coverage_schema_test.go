@@ -11,6 +11,7 @@ import (
 )
 
 func TestRecordCoveragePublishedContract(t *testing.T) {
+	t.Parallel()
 	base := NewToolSet(nil, "worker").recordCoverage()
 	// An existing installation can still have the old schema in its tools row.
 	stored := map[string]any{"type": "object", "properties": map[string]any{
@@ -38,10 +39,20 @@ func TestRecordCoveragePublishedContract(t *testing.T) {
 				t.Error("actor must remain optional")
 			}
 		}
-		for field, limit := range map[string]int{"surface": 200, "risk_area": 64, "evidence": 500, "reason": 500} {
+		for field, limit := range map[string]int{"surface": 200, "risk_area": 64, "vector": 64, "actor": 128, "evidence": 500, "reason": 500} {
 			p, _ := props[field].(map[string]any)
 			if p["maxLength"] != limit {
 				t.Errorf("%s maxLength = %v, want %d", field, p["maxLength"], limit)
+			}
+		}
+		for field, want := range map[string]string{"surface": "max 200 characters", "reason": "max 500 characters"} {
+			p, _ := props[field].(map[string]any)
+			desc, _ := p["description"].(string)
+			if strings.HasPrefix(desc, "Operator ") {
+				continue
+			}
+			if !strings.Contains(desc, want) {
+				t.Errorf("%s description should advertise %q: %q", field, want, desc)
 			}
 		}
 		artifact, _ := props["discovery_artifact"].(map[string]any)
@@ -119,6 +130,7 @@ func TestRecordCoverageContractWritesDiscovery(t *testing.T) {
 }
 
 func TestRecordCoverageSchemaRejectsKnownBadArguments(t *testing.T) {
+	t.Parallel()
 	schema := NewToolSet(nil, "").recordCoverage().InputSchema()
 	// The SDK reads required as []any, as received over JSON. It checks shape;
 	// numeric and length limits remain enforced by the handler above.
@@ -150,7 +162,7 @@ func TestRecordCoverageSchemaRejectsKnownBadArguments(t *testing.T) {
 // must opt out of that check (AcceptsRawInput) for its existing flexStrings
 // leniency (agent/discovery_gate.go) to ever run; otherwise the call never
 // reaches the handler at all.
-func TestRecordCoverageAcceptsRawInput(t *testing.T) {
+func TestRecordCoverageCoercesBareStringFromRawInput(t *testing.T) {
 	d := testDB(t)
 	t.Cleanup(func() { _ = d.Close() })
 	task, err := d.CreateTaskWithOptions("coverage-raw-input", "local fixture", db.TaskCreateOptions{})

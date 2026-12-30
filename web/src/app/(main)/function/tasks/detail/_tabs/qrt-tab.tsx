@@ -533,7 +533,7 @@ export function QRTab({ taskId }: { taskId: string }) {
                     {t("Period {n}", { n: Number(period.replace("p", "")) })} ·{" "}
                     {t("Spent {n}", { n: dynamicRun.budget_used[period] ?? 0 })}
                   </div>
-                  <ul className="mt-1 list-disc space-y-1 pl-5 text-xs">
+                  <ul className="mt-1 list-disc space-y-1 ps-5 text-xs">
                     {keys.map((key) => (
                       <li key={key}>{key}</li>
                     ))}

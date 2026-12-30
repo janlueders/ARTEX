@@ -1,3 +1,4 @@
+import { rebaseDraft } from "@/lib/reducers/draft";
 import { mergePatch, setSlice } from "@/lib/reducers/slice";
 import type {
   TamperDryRunResult,
@@ -25,6 +26,7 @@ export interface EditorState {
   respHeaders: string;
   respBodyRegex: string;
   source: string;
+  definitionEdited?: boolean;
 }
 
 export interface DryRunTarget {
@@ -83,6 +85,7 @@ export type TamperHooksPanelState = {
 export type TamperHooksPanelAction =
   | { type: "editorOpened"; form: EditorState }
   | { type: "editorFieldsChanged"; patch: Partial<EditorState> }
+  | { type: "editorRebased"; base: EditorState; next: EditorState }
   | { type: "editorClosed" }
   | { type: "deleteRequested"; hook: TamperHook }
   | { type: "deleteDialogClosed" }
@@ -126,6 +129,24 @@ export const initialTamperHooksPanelState: TamperHooksPanelState = {
   },
 };
 
+const HOOK_DEFINITION = [
+  "phase",
+  "methods",
+  "host",
+  "urlRegex",
+  "headers",
+  "bodyRegex",
+  "status",
+  "respHeaders",
+  "respBodyRegex",
+  "source",
+] as const;
+
+function rebaseEditor(draft: EditorState, base: EditorState, next: EditorState): EditorState {
+  const definition = Object.fromEntries(HOOK_DEFINITION.map((key) => [key, draft[key]]));
+  return { ...rebaseDraft(draft, base, next), ...(draft.definitionEdited && definition) };
+}
+
 export function tamperHooksPanelReducer(
   state: TamperHooksPanelState,
   action: TamperHooksPanelAction,
@@ -135,7 +156,17 @@ export function tamperHooksPanelReducer(
       return { ...state, editor: action.form };
     case "editorFieldsChanged":
       if (!state.editor) return state;
-      return { ...state, editor: { ...state.editor, ...action.patch } };
+      return {
+        ...state,
+        editor: {
+          ...state.editor,
+          ...action.patch,
+          definitionEdited: HOOK_DEFINITION.some((key) => key in action.patch) ? true : state.editor.definitionEdited,
+        },
+      };
+    case "editorRebased":
+      if (!state.editor) return state;
+      return setSlice(state, "editor", rebaseEditor(state.editor, action.base, action.next));
     case "editorClosed":
       return { ...state, editor: null };
     case "deleteRequested":

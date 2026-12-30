@@ -18,7 +18,8 @@ func TestGoalRefusalFallbackFromBoundProfileToGlobal(t *testing.T) {
 	if err != nil {
 		db.SkipPGUnavailable(t, err)
 	}
-	defer m.Close()
+	// Registered first, so it runs after the cleanups that still need the database.
+	t.Cleanup(func() { m.Close() })
 	if m.pg == nil {
 		db.SkipNoPG(t)
 	}
@@ -55,9 +56,9 @@ func TestGoalRefusalFallbackFromBoundProfileToGlobal(t *testing.T) {
 	}
 
 	boundProv, globalProv := &scriptedLLMProvider{}, &scriptedLLMProvider{}
-	s := &Server{m: m, provCache: newLLMProviderCache()}
-	s.provCache.seed(boundID, boundProv, agent.Config{})
-	s.provCache.seed(globalID, globalProv, agent.Config{})
+	s := &Server{m: m, provByProfile: map[int64]*provEntry{}}
+	s.provByProfile[boundID] = &provEntry{prov: boundProv, cfg: agent.Config{}, checkedGen: s.provCacheGen}
+	s.provByProfile[globalID] = &provEntry{prov: globalProv, cfg: agent.Config{}, checkedGen: s.provCacheGen}
 	s.llmOn, s.llmProv, s.llmHealthProfileID = true, globalProv, globalID
 	current := &taskLLMRuntime{s: s, taskID: task.ID, agentKey: "goals"}
 

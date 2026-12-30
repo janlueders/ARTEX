@@ -2,7 +2,6 @@
 
 import * as React from "react";
 
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   BuildingIcon,
   ChevronLeftIcon,
@@ -64,8 +63,6 @@ import { t } from "@/i18n";
 import { api } from "@/lib/api";
 import { parseCompanyScopeText } from "@/lib/company-scope";
 import { httpHref } from "@/lib/http-href";
-import { isFreshRead, refreshQueries } from "@/lib/query/client";
-import { queryKeys } from "@/lib/query/keys";
 import { httpStatusTone } from "@/lib/status";
 import type { Asset, Company, CompanyScopeRule } from "@/lib/types";
 import { cn } from "@/lib/utils";
@@ -124,18 +121,37 @@ export default function AssetsPage() {
   const tab = urlTab;
   const { query } = state.filters;
   const { page, size } = state.pagination;
-  const queryClient = useQueryClient();
+  const { items: rows, total, loading, loaded } = state.list;
+  const { rowsTab, dslError, refreshKey } = state.listInfo;
+  const { companies, counts } = state.meta;
+  const assetsRequestRef = React.useRef(0);
 
   // asset selection & delete
   const selected = state.selection;
-  const { ids: deleteIds, open: deleteOpen } = state.assetDelete;
+  const { ids: deleteIds, open: deleteOpen, deleting } = state.assetDelete;
 
   // "Assign to company": only the domain tabs, and only what this page shows.
   const assignable = tab === "root_domain" || tab === "subdomain";
   const [assignOpen, setAssignOpen] = React.useState(false);
+  const assignRules = React.useMemo<CompanyScopeRule[]>(() => {
+    const seen = new Set<string>();
+    const rules: CompanyScopeRule[] = [];
+    for (const asset of rows) {
+      if (!selected.has(asset.id)) continue;
+      const host = (asset.domain ?? asset.root_domain ?? "").trim().toLowerCase();
+      if (!host || seen.has(host)) continue;
+      seen.add(host);
+      rules.push({ kind: "domain", value: host });
+    }
+    return rules;
+  }, [rows, selected]);
 
   // company delete
-  const { target: companyDeleteTarget, deleteAssets: companyDeleteAssets } = state.companyDelete;
+  const {
+    target: companyDeleteTarget,
+    deleteAssets: companyDeleteAssets,
+    deleting: companyDeleting,
+  } = state.companyDelete;
 
   // Stable callbacks with the setter signatures the children expect.
   const setQuery = React.useCallback((q: string) => dispatch({ type: "queryChanged", query: q }), []);
@@ -149,123 +165,106 @@ export default function AssetsPage() {
   );
 
   // Companies + per-type counts (tab badges) — loaded on demand, no background polling.
-  const companiesQuery = useQuery({ queryKey: queryKeys.companies(), queryFn: api.companies });
-  const companies = companiesQuery.data ?? [];
-  const companiesFresh = isFreshRead(companiesQuery);
-  const counts = useQuery({ queryKey: queryKeys.assetCounts(), queryFn: () => api.assetCounts() }).data ?? {};
+  const loadMeta = React.useCallback(() => {
+    api
+      .companies()
+      .then((c) => dispatch({ type: "companiesLoaded", companies: c }))
+      .catch(() => {
+        /* Keep the last successful company snapshot on a transient failure. */
+      });
+    api
+      .assetCounts()
+      .then((c) => dispatch({ type: "countsLoaded", counts: c }))
+      .catch(() => {
+        /* Keep the last successful counters on a transient failure. */
+      });
+  }, []);
 
   // Manual refresh: reload counts/companies and re-fetch the current page.
   const refresh = React.useCallback(() => {
-    void refreshQueries(queryClient, { queryKey: queryKeys.companies() });
-    void refreshQueries(queryClient, { queryKey: queryKeys.assetCounts() });
-    void refreshQueries(queryClient, { queryKey: queryKeys.assetsAll() });
-    void refreshQueries(queryClient, { queryKey: queryKeys.searchAssetsAll() });
-    dispatch({ type: "selection/cleared" });
-  }, [queryClient]);
+    loadMeta();
+    dispatch({ type: "refreshRequested" });
+  }, [loadMeta]);
 
-  const toggleSelect = (id: number) => {
-    if (!listFresh) return;
-    dispatch({ type: "selection/toggled", id });
-  };
-
-  const toggleSelectAll = (ids: number[]) => {
-    if (!listFresh) return;
-    dispatch({ type: "pageRowsToggled", ids });
-  };
-
-  const openDelete = (ids: number[]) => {
-    if (!listFresh) return;
-    dispatch({ type: "assetDeleteChanged", patch: { ids, open: true } });
-  };
-
-  const assetDeletion = useMutation({
-    mutationFn: (ids: number[]) => api.deleteAssets(ids),
-    onSuccess: (res) => {
+  const confirmDelete = async () => {
+    dispatch({ type: "assetDeleteStarted" });
+    try {
+      const res = await api.deleteAssets(deleteIds);
       toast.success(t("Deleted {count} assets", { count: res.deleted }));
       dispatch({ type: "selection/cleared" });
       refresh();
-    },
-    onError: (e) => toast.error(t("Delete failed: {error}", { error: String(e?.message ?? e) })),
-    onSettled: () => dispatch({ type: "assetDeleteChanged", patch: { open: false } }),
-  });
-  const deleting = assetDeletion.isPending;
+    } catch (e) {
+      toast.error(t("Delete failed: {error}", { error: String((e as Error)?.message ?? e) }));
+    } finally {
+      dispatch({ type: "assetDeleteFinished" });
+    }
+  };
 
-  const companyDeletion = useMutation({
-    mutationFn: ({ company, deleteAssets }: { company: Company; deleteAssets: boolean }) =>
-      api.deleteCompany(company.id, deleteAssets),
-    onSuccess: (res, { deleteAssets }) => {
+  const confirmDeleteCompany = async () => {
+    if (!companyDeleteTarget) return;
+    dispatch({ type: "companyDeleteStarted" });
+    try {
+      const res = await api.deleteCompany(companyDeleteTarget.id, companyDeleteAssets);
       const msg =
-        deleteAssets && res.assets_deleted > 0
+        companyDeleteAssets && res.assets_deleted > 0
           ? t("Company deleted, along with {count} assets", { count: res.assets_deleted })
           : t("Company deleted");
       toast.success(msg);
       refresh();
-    },
-    onError: (e) => toast.error(t("Delete failed: {error}", { error: String(e?.message ?? e) })),
-    onSettled: () => dispatch({ type: "companyDeleteDismissed" }),
-  });
-  const companyDeleting = companyDeletion.isPending;
+    } catch (e) {
+      toast.error(t("Delete failed: {error}", { error: String((e as Error)?.message ?? e) }));
+    } finally {
+      dispatch({ type: "companyDeleteFinished" });
+    }
+  };
+
+  React.useEffect(() => {
+    loadMeta();
+  }, [loadMeta]);
 
   // Switching tabs resets query + page + selection, and tab, size and query changes reset the page,
   // inside the reducer. The company switcher lives outside it, so its page reset stays here.
   // biome-ignore lint/correctness/useExhaustiveDependencies: a company change intentionally resets server pagination.
-  React.useEffect(() => {
-    dispatch({ type: "pagination/pageChanged", page: 0 });
-    dispatch({ type: "selection/cleared" });
-  }, [companyId]);
+  React.useEffect(() => dispatch({ type: "pagination/pageChanged", page: 0 }), [companyId]);
 
   const dslMode = query.trim() !== "";
 
   // Server-side paginated page loader for the active data tab (company tab excluded).
-  const params = { tab, size, offset: page * size, companyId, dsl: query.trim() };
-  const paramsKey = JSON.stringify(params);
-  const [requested, setRequested] = React.useState(params);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: refreshKey is an explicit manual-reload trigger.
   React.useEffect(() => {
-    const next: typeof requested = JSON.parse(paramsKey);
-    const tid = setTimeout(() => setRequested(next), next.dsl ? 400 : 0);
-    return () => clearTimeout(tid);
-  }, [paramsKey]);
-  const settled = JSON.stringify(requested) === paramsKey;
-  const listQuery = useQuery({
-    queryKey: requested.dsl
-      ? queryKeys.searchAssets(requested.dsl, requested.tab, requested.size, requested.offset, requested.companyId)
-      : queryKeys.assets(requested.tab, requested.size, requested.offset, requested.companyId),
-    queryFn: () =>
-      requested.dsl
-        ? api.searchAssets(requested.dsl, requested.tab, requested.size, requested.offset, requested.companyId)
-        : api.assets(requested.tab, requested.size, requested.offset, requested.companyId),
-    enabled: requested.tab !== "company",
-    placeholderData: (previous, previousQuery) =>
-      previousQuery?.queryKey[1] === requested.tab && previousQuery.queryKey[4] === requested.companyId
-        ? previous
-        : undefined,
-  });
-  const rows = (!listQuery.isError && listQuery.data?.assets) || [];
-  const total = (!listQuery.isError && listQuery.data?.total) || 0;
-  const assignRules = React.useMemo<CompanyScopeRule[]>(() => {
-    const seen = new Set<string>();
-    const rules: CompanyScopeRule[] = [];
-    for (const asset of rows) {
-      if (!selected.has(asset.id)) continue;
-      const host = (asset.domain ?? asset.root_domain ?? "").trim().toLowerCase();
-      if (!host || seen.has(host)) continue;
-      seen.add(host);
-      rules.push({ kind: "domain", value: host });
-    }
-    return rules;
-  }, [rows, selected]);
-  const dslError = listQuery.error ? String(listQuery.error.message ?? listQuery.error) : "";
-  const listFresh = settled && listQuery.isSuccess && !listQuery.isPlaceholderData && listQuery.isFetchedAfterMount;
-  const loading = tab !== "company" && (!settled || listQuery.isFetching);
-  const loaded = requested.tab === tab && !listQuery.isPending;
-  const rowsTab = requested.tab === tab && listQuery.data ? tab : "";
+    if (tab === "company") return;
+    const request = ++assetsRequestRef.current;
+    const dsl = query.trim();
+    dispatch({ type: "list/loadStarted" });
+    const offset = page * size;
+    const run = async () => {
+      try {
+        const r = dsl
+          ? await api.searchAssets(dsl, tab, size, offset, companyId)
+          : await api.assets(tab, size, offset, companyId);
+        if (assetsRequestRef.current !== request) return;
+        dispatch({ type: "listLoaded", tab, rows: r.assets, total: r.total });
+      } catch (e) {
+        if (assetsRequestRef.current !== request) return;
+        dispatch({ type: "listLoadFailed", tab, error: String((e as Error)?.message ?? e) });
+      } finally {
+        if (assetsRequestRef.current === request) {
+          dispatch({ type: "list/loadFinished" });
+        }
+      }
+    };
+    const tid = setTimeout(run, dsl ? 400 : 0);
+    return () => {
+      clearTimeout(tid);
+      if (assetsRequestRef.current === request) assetsRequestRef.current++;
+    };
+  }, [tab, page, size, query, refreshKey, companyId]);
 
-  const totalSettled = settled && listQuery.isSuccess && !listQuery.isPlaceholderData && !listQuery.isFetching;
   React.useEffect(() => {
-    if (tab === "company" || !totalSettled) return;
+    if (tab === "company") return;
     const lastPage = Math.max(0, Math.ceil(total / size) - 1);
     if (page > lastPage) setPage(lastPage);
-  }, [page, size, tab, total, totalSettled, setPage]);
+  }, [page, size, tab, total, setPage]);
 
   const companyById = React.useMemo(() => {
     const m = new Map<number, string>();
@@ -351,7 +350,7 @@ export default function AssetsPage() {
               <TabsTrigger key={t.key} value={t.key}>
                 <t.icon className="size-3.5" />
                 {t.label}
-                <span className="ml-1 tabular-nums text-muted-foreground">{tabCounts[t.key]}</span>
+                <span className="ms-1 tabular-nums text-muted-foreground">{tabCounts[t.key]}</span>
               </TabsTrigger>
             ))}
           </TabsList>
@@ -365,9 +364,9 @@ export default function AssetsPage() {
                 <TableHeader className="sticky top-0 z-10 bg-card">
                   <TableRow>
                     <TableHead>{t("Company")}</TableHead>
-                    <TableHead className="w-24 text-right">{t("Assets")}</TableHead>
+                    <TableHead className="w-24 text-end">{t("Assets")}</TableHead>
                     <TableHead>{t("Asset scope")}</TableHead>
-                    <TableHead className="w-36 text-right">{t("Actions")}</TableHead>
+                    <TableHead className="w-36 text-end">{t("Actions")}</TableHead>
                   </TableRow>
                 </TableHeader>
                 <TableBody>
@@ -379,7 +378,7 @@ export default function AssetsPage() {
                           <span className="font-medium">{c.name}</span>
                         </div>
                       </TableCell>
-                      <TableCell className="text-right tabular-nums text-sm">{c.asset_count}</TableCell>
+                      <TableCell className="text-end tabular-nums text-sm">{c.asset_count}</TableCell>
                       <TableCell>
                         {c.scope?.length ? (
                           <div className="flex flex-wrap gap-1">
@@ -393,9 +392,9 @@ export default function AssetsPage() {
                           <span className="text-xs text-muted-foreground">{t("No scope set")}</span>
                         )}
                       </TableCell>
-                      <TableCell className="text-right">
+                      <TableCell className="text-end">
                         <div className="flex items-center justify-end gap-1.5">
-                          <EditScopeDialog company={c} ready={companiesFresh} onSaved={refresh} />
+                          <EditScopeDialog company={c} onSaved={refresh} />
                           <AppendScopeDialog company={c} onSaved={refresh} />
                           <Button
                             variant="ghost"
@@ -444,7 +443,7 @@ export default function AssetsPage() {
           >
             {slice(tabData("root_domain")).map((a) => (
               <TableRow key={a.id} className={selected.has(a.id) ? "bg-muted/40" : undefined}>
-                <TableCell className="w-8 pr-0">
+                <TableCell className="w-8 pe-0">
                   <Checkbox
                     checked={selected.has(a.id)}
                     onCheckedChange={() => dispatch({ type: "selection/toggled", id: a.id })}
@@ -455,7 +454,7 @@ export default function AssetsPage() {
                 <TableCell className="text-xs">
                   {companyName(a.company_id) || <span className="text-muted-foreground">{t("Unassigned")}</span>}
                 </TableCell>
-                <TableCell className="w-8 pl-0">
+                <TableCell className="w-8 ps-0">
                   <Button
                     variant="ghost"
                     size="icon"
@@ -488,7 +487,7 @@ export default function AssetsPage() {
           >
             {slice(tabData("ip")).map((a) => (
               <TableRow key={a.id} className={selected.has(a.id) ? "bg-muted/40" : undefined}>
-                <TableCell className="w-8 pr-0">
+                <TableCell className="w-8 pe-0">
                   <Checkbox
                     checked={selected.has(a.id)}
                     onCheckedChange={() => dispatch({ type: "selection/toggled", id: a.id })}
@@ -505,7 +504,7 @@ export default function AssetsPage() {
                     mono
                   />
                 </TableCell>
-                <TableCell className="w-8 pl-0">
+                <TableCell className="w-8 ps-0">
                   <Button
                     variant="ghost"
                     size="icon"
@@ -538,7 +537,7 @@ export default function AssetsPage() {
           >
             {slice(tabData("subdomain")).map((a) => (
               <TableRow key={a.id} className={selected.has(a.id) ? "bg-muted/40" : undefined}>
-                <TableCell className="w-8 pr-0">
+                <TableCell className="w-8 pe-0">
                   <Checkbox
                     checked={selected.has(a.id)}
                     onCheckedChange={() => dispatch({ type: "selection/toggled", id: a.id })}
@@ -550,7 +549,7 @@ export default function AssetsPage() {
                 <TableCell className="max-w-xs truncate font-mono text-xs">
                   {(Array.isArray(a.record_value) ? a.record_value.join(", ") : a.record_value) || "—"}
                 </TableCell>
-                <TableCell className="w-8 pl-0">
+                <TableCell className="w-8 ps-0">
                   <Button
                     variant="ghost"
                     size="icon"
@@ -583,7 +582,7 @@ export default function AssetsPage() {
           >
             {slice(tabData("app")).map((a) => (
               <TableRow key={a.id} className={selected.has(a.id) ? "bg-muted/40" : undefined}>
-                <TableCell className="w-8 pr-0">
+                <TableCell className="w-8 pe-0">
                   <Checkbox
                     checked={selected.has(a.id)}
                     onCheckedChange={() => dispatch({ type: "selection/toggled", id: a.id })}
@@ -593,7 +592,7 @@ export default function AssetsPage() {
                 <TableCell className="font-mono text-xs">{a.bundle_id || "—"}</TableCell>
                 <TableCell className="text-xs">{a.category || "—"}</TableCell>
                 <TableCell className="text-xs">{a.app_icp || "—"}</TableCell>
-                <TableCell className="w-8 pl-0">
+                <TableCell className="w-8 ps-0">
                   <Button
                     variant="ghost"
                     size="icon"
@@ -645,7 +644,7 @@ export default function AssetsPage() {
               }
               return (
                 <TableRow key={a.id} className={selected.has(a.id) ? "bg-muted/40" : undefined}>
-                  <TableCell className="w-8 pr-0">
+                  <TableCell className="w-8 pe-0">
                     <Checkbox
                       checked={selected.has(a.id)}
                       onCheckedChange={() => dispatch({ type: "selection/toggled", id: a.id })}
@@ -694,7 +693,7 @@ export default function AssetsPage() {
                       })
                     )}
                   </TableCell>
-                  <TableCell className="w-8 pl-0">
+                  <TableCell className="w-8 ps-0">
                     <Button
                       variant="ghost"
                       size="icon"
@@ -728,7 +727,7 @@ export default function AssetsPage() {
           >
             {slice(tabData("endpoint")).map((a) => (
               <TableRow key={a.id} className={selected.has(a.id) ? "bg-muted/40" : undefined}>
-                <TableCell className="w-8 pr-0">
+                <TableCell className="w-8 pe-0">
                   <Checkbox
                     checked={selected.has(a.id)}
                     onCheckedChange={() => dispatch({ type: "selection/toggled", id: a.id })}
@@ -749,7 +748,7 @@ export default function AssetsPage() {
                     mono
                   />
                 </TableCell>
-                <TableCell className="w-8 pl-0">
+                <TableCell className="w-8 ps-0">
                   <Button
                     variant="ghost"
                     size="icon"
@@ -781,9 +780,9 @@ export default function AssetsPage() {
             <AlertDialogAction
               onClick={(e) => {
                 e.preventDefault();
-                assetDeletion.mutate(deleteIds);
+                void confirmDelete();
               }}
-              disabled={deleting || !listFresh}
+              disabled={deleting}
               className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
             >
               {deleting ? t("Deleting…") : t("Confirm delete")}
@@ -836,8 +835,7 @@ export default function AssetsPage() {
             <AlertDialogAction
               onClick={(e) => {
                 e.preventDefault();
-                if (companyDeleteTarget)
-                  companyDeletion.mutate({ company: companyDeleteTarget, deleteAssets: companyDeleteAssets });
+                void confirmDeleteCompany();
               }}
               disabled={companyDeleting}
               className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
@@ -893,7 +891,7 @@ function AssetCard({
             <TableRow>
               {cols.map((c, i) =>
                 c === "" && i === 0 && onToggleAll ? (
-                  <TableHead key={i} className="w-8 pr-0">
+                  <TableHead key={i} className="w-8 pe-0">
                     <Checkbox
                       checked={allSelected ? true : someSelected ? "indeterminate" : false}
                       onCheckedChange={() => onToggleAll(pageIds)}
@@ -945,6 +943,7 @@ function AssetCard({
                 className="size-7"
                 disabled={page <= 0}
                 onClick={() => onPage((p) => Math.max(0, p - 1))}
+                aria-label={t("Previous page")}
               >
                 <ChevronLeftIcon />
               </Button>
@@ -957,6 +956,7 @@ function AssetCard({
                 className="size-7"
                 disabled={page + 1 >= pageCount}
                 onClick={() => onPage((p) => Math.min(pageCount - 1, p + 1))}
+                aria-label={t("Next page")}
               >
                 <ChevronRightIcon />
               </Button>
@@ -1102,7 +1102,7 @@ function CompanyDialog({ onSaved }: { onSaved: () => void }) {
 }
 
 // Edit (overwrite) asset scope dialog
-function EditScopeDialog({ company, ready, onSaved }: { company: Company; ready: boolean; onSaved: () => void }) {
+function EditScopeDialog({ company, onSaved }: { company: Company; onSaved: () => void }) {
   const [open, setOpen] = React.useState(false);
   const [scopeText, setScopeText] = React.useState("");
   const [reason, setReason] = React.useState("");
@@ -1113,14 +1113,11 @@ function EditScopeDialog({ company, ready, onSaved }: { company: Company; ready:
     [preservedScopeRules, scopeText],
   );
 
-  const changeOpen = (next: boolean) => {
-    if (next && !ready) return;
-    if (next) {
-      setScopeText(savedScopeText(company));
-      setReason("");
-    }
-    setOpen(next);
-  };
+  React.useEffect(() => {
+    if (!open) return;
+    setScopeText(savedScopeText(company));
+    setReason("");
+  }, [open, company]);
 
   const submit = async () => {
     if (parsedScope.errors.length > 0) {
@@ -1144,9 +1141,9 @@ function EditScopeDialog({ company, ready, onSaved }: { company: Company; ready:
   };
 
   return (
-    <Dialog open={open} onOpenChange={changeOpen}>
+    <Dialog open={open} onOpenChange={setOpen}>
       <DialogTrigger asChild>
-        <Button variant="outline" size="sm" className="h-7" disabled={!ready}>
+        <Button variant="outline" size="sm" className="h-7">
           {t("Edit")}
         </Button>
       </DialogTrigger>

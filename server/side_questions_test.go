@@ -21,6 +21,19 @@ import (
 	"github.com/Autumn-27/norma/llm"
 )
 
+func TestSideModelTimeoutIdentity(t *testing.T) {
+	t.Parallel()
+	cfg := agent.Config{Format: "openai", BaseURL: "https://model.example/v1", Model: "example", Stream: true, ExtraBody: "{}"}
+	// Identity of this profile before per-profile timeouts were introduced.
+	const legacy = "c6c2b8822015d7051a3dfeacf7b628716e11aac33dd5ceba78eeb38abac0fa01"
+	for _, timeout := range []time.Duration{0, 10 * time.Minute, 90 * time.Second, -time.Second} {
+		cfg.RequestTimeout = timeout
+		if got := sideModel(cfg, 1, "example").Identity; got != legacy {
+			t.Errorf("timeout %s changed the saved identity to %s", timeout, got)
+		}
+	}
+}
+
 type sideHTTPProvider struct {
 	started chan llm.CompletionRequest
 	release chan struct{}
@@ -146,7 +159,7 @@ func newSideHTTPFixture(t *testing.T) *sideHTTPFixture {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &Server{m: m, engine: NewEngine(m), ctx: ctx, jwtKey: []byte("btw-test-signing-key-only"), chatBusy: map[string]bool{},
-		provCache: newLLMProviderCache()}
+		provByProfile: map[int64]*provEntry{}}
 	s.initSideQuestions()
 	p := &sideHTTPProvider{started: make(chan llm.CompletionRequest, 16), release: make(chan struct{})}
 	cfg := agent.Config{Format: llm.FormatOpenAI, BaseURL: "http://fixture.invalid", Model: "fixture", Stream: true}
@@ -426,7 +439,7 @@ func TestSideRejectsDeletedOrChangedCachedProfile(t *testing.T) {
 	if !ok {
 		t.Fatal("profile unavailable")
 	}
-	f.s.provCache.seed(id, f.provider, cfg)
+	f.s.provByProfile[id] = &provEntry{prov: f.provider, cfg: cfg, checkedGen: f.s.provCacheGen}
 	model := sideModel(cfg, id, p.Name)
 	if _, err = f.s.sideProvider(model); err != nil {
 		t.Fatal(err)

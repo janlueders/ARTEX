@@ -6,6 +6,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { BanIcon, PencilIcon, PlusIcon, Trash2Icon } from "lucide-react";
 import { toast } from "sonner";
 
+import { ReadErrorNotice } from "@/components/read-error-notice";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
@@ -19,8 +20,9 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { Textarea } from "@/components/ui/textarea";
 import { t } from "@/i18n";
 import { api } from "@/lib/api";
-import { isFreshRead, refreshQueries } from "@/lib/query/client";
+import { refreshQueries } from "@/lib/query/client";
 import { queryKeys } from "@/lib/query/keys";
+import { useReadState } from "@/lib/query/use-fresh-read";
 import type { AssetInterceptKind, AssetInterceptRule } from "@/lib/types";
 
 import {
@@ -96,25 +98,22 @@ export default function AssetInterceptPage() {
   const queryClient = useQueryClient();
   const rulesQuery = useQuery({
     queryKey: queryKeys.assetInterceptRules(),
-    queryFn: () =>
-      api.assetInterceptRules().catch((e: Error) => {
-        toast.error(t("Failed to load asset interception rules"));
-        throw e;
-      }),
+    queryFn: () => api.assetInterceptRules(),
   });
   const rules = rulesQuery.data ?? [];
   const loading = rulesQuery.isPending;
-  const rulesFresh = isFreshRead(rulesQuery);
+  const rulesRead = useReadState(queryKeys.assetInterceptRules());
+  const rulesFresh = rulesRead.fresh;
   const reload = () => void refreshQueries(queryClient, { queryKey: queryKeys.assetInterceptRules() });
 
   const save = useMutation({
-    mutationFn: async (payload: RuleForm) => {
-      if (editing) await api.updateAssetInterceptRule(editing.id, payload);
+    mutationFn: async ({ id, payload }: { id: number | null; payload: RuleForm }) => {
+      if (id !== null) await api.updateAssetInterceptRule(id, payload);
       else await api.createAssetInterceptRule(payload);
     },
-    onSuccess: () => {
-      toast.success(editing ? t("Rule updated") : t("Rule created"));
-      if (!editing) draft.current = null;
+    onSuccess: (_, { id }) => {
+      toast.success(id !== null ? t("Rule updated") : t("Rule created"));
+      if (id === null) draft.current = null;
       dispatch({ type: "editorOpenChanged", open: false });
       reload();
     },
@@ -133,15 +132,17 @@ export default function AssetInterceptPage() {
   }
 
   function handleSave() {
+    if (editing && !rulesFresh) return;
     const err = frontValidate(form);
     if (err) {
       toast.error(err);
       return;
     }
-    save.mutate({ ...form, pattern: form.pattern.trim() });
+    save.mutate({ id: editing?.id ?? null, payload: { ...form, pattern: form.pattern.trim() } });
   }
 
   async function handleDelete(rule: AssetInterceptRule) {
+    if (!rulesRead.seen) return;
     if (
       !window.confirm(
         t('Are you sure you want to delete asset interception rule "{pattern}"?', { pattern: rule.pattern }),
@@ -197,7 +198,11 @@ export default function AssetInterceptPage() {
 
       <Card>
         <CardContent className="p-0">
-          {loading ? (
+          {!rulesRead.seen && rulesQuery.isError ? (
+            <div className="p-6">
+              <ReadErrorNotice error={rulesQuery.error} onRetry={reload} />
+            </div>
+          ) : loading ? (
             <p className="p-6 text-sm text-muted-foreground">{t("Loading…")}</p>
           ) : rules.length === 0 ? (
             <div className="flex flex-col items-center justify-center gap-2 py-16 text-center">
@@ -249,6 +254,8 @@ export default function AssetInterceptPage() {
                           size="icon"
                           variant="ghost"
                           className="h-7 w-7"
+                          aria-label={t("Edit")}
+                          title={t("Edit")}
                           onClick={() => dispatch({ type: "editRuleOpened", rule })}
                           disabled={!rulesFresh}
                         >
@@ -258,6 +265,9 @@ export default function AssetInterceptPage() {
                           size="icon"
                           variant="ghost"
                           className="h-7 w-7 text-destructive hover:text-destructive"
+                          aria-label={t("Delete")}
+                          title={t("Delete")}
+                          disabled={!rulesRead.seen}
                           onClick={() => handleDelete(rule)}
                         >
                           <Trash2Icon className="h-3.5 w-3.5" />
@@ -359,7 +369,7 @@ export default function AssetInterceptPage() {
             >
               {t("Cancel")}
             </Button>
-            <Button onClick={handleSave} disabled={saving}>
+            <Button onClick={handleSave} disabled={saving || (editing !== null && !rulesFresh)}>
               {saving ? t("Saving…") : t("Save")}
             </Button>
           </SheetFooter>

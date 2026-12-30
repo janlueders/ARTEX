@@ -10,7 +10,10 @@ import {
 export function createQueryClient() {
   return new QueryClient({
     queryCache: new QueryCache({
-      onError: (error, query) => console.error(`Failed to load ${JSON.stringify(query.queryKey)}:`, error),
+      onError: (error, query) => {
+        console.error(`Failed to load ${query.queryKey[0]}:`, "status" in error ? error.status : error.name);
+        if (query.meta?.dropDataOn404 && "status" in error && error.status === 404) query.setState({ data: undefined });
+      },
     }),
     defaultOptions: {
       queries: {
@@ -27,19 +30,11 @@ export function createQueryClient() {
   });
 }
 
-export const POLL = {
-  refetchOnWindowFocus: true,
-} as const;
+export const POLL = { refetchOnWindowFocus: true } as const;
 
-export function isFreshRead(query: { isSuccess: boolean; isFetchedAfterMount: boolean; isFetching: boolean }) {
-  return query.isSuccess && query.isFetchedAfterMount && !query.isFetching;
-}
+export const OPENED_RECORD = { meta: { dropDataOn404: true } } as const;
 
-export type WriteOptions = {
-  /** Restart reads the write cancelled. Pass false for optimistic writes (the caller refreshes once the
-   * mutation settles) and for caches the server cannot rebuild, such as appended chunks. */
-  restart?: boolean;
-};
+export type WriteOptions = { restart?: boolean };
 
 export async function writeQueryData<T>(
   client: QueryClient,

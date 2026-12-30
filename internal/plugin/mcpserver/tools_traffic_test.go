@@ -43,6 +43,7 @@ func TestProxyRecordSearchGet(t *testing.T) {
 		t.Fatalf("traffic.Open: %v", err)
 	}
 	defer tr.Close()
+	tr.SetRequireAuth(false) // as artex-mcp does
 	go func() { _ = tr.Start() }()
 
 	proxyURL, _ := url.Parse("http://" + proxyAddr)

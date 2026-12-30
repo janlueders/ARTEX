@@ -5,7 +5,6 @@ import * as React from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 
-import { useQuery } from "@tanstack/react-query";
 import { ChevronDown, ChevronRight } from "lucide-react";
 
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
@@ -32,8 +31,7 @@ import {
 import { t } from "@/i18n";
 import { api } from "@/lib/api";
 import { getLocalStorageValue, setLocalStorageValue } from "@/lib/local-storage.client";
-import { POLL } from "@/lib/query/client";
-import { queryKeys } from "@/lib/query/keys";
+import { setVisibleInterval } from "@/lib/polling";
 import { cn } from "@/lib/utils";
 import type {
   NavBadge,
@@ -121,7 +119,8 @@ export function NavMain({ items }: NavMainProps) {
   // Collapsed to icons, the labels are hidden, so every group shows its icons.
   const iconsOnly = state === "collapsed" && !isMobile;
   const { closed, toggle } = useClosedGroups();
-  const rawPath = usePathname();
+  // Static exports append a trailing slash, while sidebar URLs omit it.
+  const rawPath = usePathname().replace(/\/+$/, "") || "/";
   // Route segments contain Chinese, so the pathname may be percent-encoded; decode it before comparing against nav urls so highlighting hits.
   const path = (() => {
     try {
@@ -182,7 +181,7 @@ export function NavMain({ items }: NavMainProps) {
               >
                 <CollapsibleTrigger>
                   {group.label}
-                  <ChevronDown className="ml-auto transition-transform duration-200 group-data-[state=closed]/category:-rotate-90" />
+                  <ChevronDown className="ms-auto transition-transform duration-200 group-data-[state=closed]/category:-rotate-90" />
                 </CollapsibleTrigger>
               </SidebarGroupLabel>
               <CollapsibleContent>{menu}</CollapsibleContent>
@@ -216,17 +215,27 @@ function NavItem({ item, isItemActive, isSubItemActive, isSubmenuOpen }: NavItem
   );
 }
 
-// InterceptPendingBadge polls /api/intercept/pending every 5 s and shows a red
-// count badge when there are unresolved approval requests.
+// InterceptPendingBadge polls /api/intercept/pending/count every 5 s and shows
+// a count badge when there are unresolved approval requests.
 function InterceptPendingBadge() {
-  const count =
-    useQuery({
-      queryKey: queryKeys.interceptPending(),
-      queryFn: api.interceptPending,
-      select: (list) => list.length,
-      refetchInterval: 5000,
-      ...POLL,
-    }).data ?? 0;
+  const [count, setCount] = React.useState(0);
+  React.useEffect(() => {
+    let live = true;
+    async function poll() {
+      try {
+        const pending = await api.interceptPendingCount();
+        if (live) setCount(pending);
+      } catch {
+        /* ignore */
+      }
+    }
+    void poll();
+    const stopPolling = setVisibleInterval(poll, 5000);
+    return () => {
+      live = false;
+      stopPolling();
+    };
+  }, []);
   if (count === 0) return null;
   return (
     <SidebarMenuBadge className="flex h-4.5 min-w-[18px] items-center justify-center rounded-full bg-amber-500 px-1 text-[10px] font-semibold leading-none text-white shadow-sm ring-1 ring-amber-400/40">
@@ -242,6 +251,7 @@ function NavLinkItem({ item, isActive, showIconFallback }: NavLinkItemProps) {
         <Link
           prefetch={false}
           href={item.url}
+          aria-current={isActive ? "page" : undefined}
           target={item.newTab ? "_blank" : undefined}
           rel={item.newTab ? "noreferrer" : undefined}
         >
@@ -319,7 +329,7 @@ function NavCollapsibleItem({ item, isActive, defaultOpen, isSubItemActive }: Na
           <SidebarMenuButton tooltip={item.title} isActive={isActive} disabled={item.disabled}>
             {Icon && <Icon />}
             <span>{item.title}</span>
-            <ChevronRight className="ml-auto transition-transform duration-200 group-data-[state=open]/collapsible:rotate-90" />
+            <ChevronRight className="ms-auto transition-transform duration-200 group-data-[state=open]/collapsible:rotate-90" />
           </SidebarMenuButton>
         </CollapsibleTrigger>
         <NavItemBadge badge={item.badge} />
@@ -339,6 +349,7 @@ function NavCollapsibleItem({ item, isActive, defaultOpen, isSubItemActive }: Na
                     <Link
                       prefetch={false}
                       href={subItem.url}
+                      aria-current={isSubItemActive(subItem.url) ? "page" : undefined}
                       target={subItem.newTab ? "_blank" : undefined}
                       rel={subItem.newTab ? "noreferrer" : undefined}
                     >

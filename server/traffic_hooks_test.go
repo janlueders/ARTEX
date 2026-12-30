@@ -19,6 +19,10 @@ func TestTamperHooksAPIValidationKillSwitchCRUDVersionsRollbackDryRun(t *testing
 		db.SkipPGUnavailable(t, err)
 	}
 	t.Cleanup(func() { _ = m.Close() })
+	// Task canaries of earlier tests are hooks too and count against the limit.
+	if _, err := m.pg.Exec(`DELETE FROM traffic_tamper_hooks WHERE name LIKE 'canary-task-%'`); err != nil {
+		t.Fatal(err)
+	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()

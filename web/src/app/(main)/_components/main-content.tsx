@@ -1,10 +1,9 @@
 "use client";
 
-import { type ReactNode, useState } from "react";
+import { type ReactNode, useEffect, useState } from "react";
 
 import { usePathname } from "next/navigation";
 
-import { useQuery } from "@tanstack/react-query";
 import { X } from "lucide-react";
 
 import { Separator } from "@/components/ui/separator";
@@ -12,7 +11,6 @@ import { SidebarTrigger } from "@/components/ui/sidebar";
 import { t } from "@/i18n";
 import { api } from "@/lib/api";
 import { getLocalStorageValue, setLocalStorageValue } from "@/lib/local-storage.client";
-import { queryKeys } from "@/lib/query/keys";
 import { cn } from "@/lib/utils";
 
 import { SearchDialog } from "./sidebar/search-dialog";
@@ -38,13 +36,21 @@ const UPDATE_DISMISSED_KEY = "artex-update-dismissed";
 
 export function MainContent({ children }: { children: ReactNode }) {
   const pathname = usePathname();
-  const health = useQuery({ queryKey: queryKeys.health(), queryFn: api.health }).data;
-  const [dismissed, setDismissed] = useState("");
   // Only set when the backend has the opt-in update check on (ARTEX_UPDATE_CHECK) and found a newer release.
-  const newest = health?.latest_version ?? "";
-  const latest = newest && newest !== dismissed && getLocalStorageValue(UPDATE_DISMISSED_KEY) !== newest ? newest : "";
+  const [latest, setLatest] = useState("");
   // Set when the server started with agent isolation degraded (server/isolation.go): the self-test failure.
-  const degraded = health?.isolation?.mode === "degraded" ? (health.isolation.reason ?? "") : null;
+  const [degraded, setDegraded] = useState<string | null>(null);
+
+  useEffect(() => {
+    api
+      .health()
+      .then((h) => {
+        const l = h.latest_version ?? "";
+        setLatest(l && getLocalStorageValue(UPDATE_DISMISSED_KEY) !== l ? l : "");
+        setDegraded(h.isolation?.mode === "degraded" ? (h.isolation.reason ?? "") : null);
+      })
+      .catch(() => undefined);
+  }, []);
 
   // Not dismissible: it stays as long as the server runs without agent isolation.
   const isolationBanner =
@@ -71,7 +77,7 @@ export function MainContent({ children }: { children: ReactNode }) {
         className="text-muted-foreground hover:text-foreground"
         onClick={() => {
           setLocalStorageValue(UPDATE_DISMISSED_KEY, latest);
-          setDismissed(latest);
+          setLatest("");
         }}
       >
         <X className="size-3.5" />
@@ -103,7 +109,7 @@ export function MainContent({ children }: { children: ReactNode }) {
       >
         <div className="flex w-full items-center justify-between px-4 lg:px-6">
           <div className="flex items-center gap-1 lg:gap-2">
-            <SidebarTrigger className="-ml-1" />
+            <SidebarTrigger className="-ms-1" />
             <Separator
               orientation="vertical"
               className="mx-2 data-[orientation=vertical]:h-4 data-[orientation=vertical]:self-center"

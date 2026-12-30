@@ -40,7 +40,7 @@ func hasSeedIntent(t *testing.T, task *Task) bool {
 func TestLaunchTaskSeedsByDefault(t *testing.T) {
 	f := newTargetScopeFixture(t)
 	task := f.newTask(t) // open goal present ⇒ the planner loop would otherwise need a round first
-	f.s.launchTask(task, "seed text "+task.Goal, resolveSeedFirstFlag(nil))
+	f.s.launchTask(task, "seed text "+task.Goal, resolveSeedFirstFlag(nil), false)
 	waitUntil(t, "seed intent on default launch", func() bool { return hasSeedIntent(t, task) })
 }
 
@@ -48,7 +48,7 @@ func TestLaunchTaskHonorsExplicitFalse(t *testing.T) {
 	f := newTargetScopeFixture(t)
 	task := f.newTask(t)
 	fa := false
-	f.s.launchTask(task, "seed text "+task.Goal, resolveSeedFirstFlag(&fa))
+	f.s.launchTask(task, "seed text "+task.Goal, resolveSeedFirstFlag(&fa), false)
 	// Grace period: launchTask is async internally; without a resolver the
 	// engine loops no-op, so anything that shows up late would be noise.
 	time.Sleep(800 * time.Millisecond)

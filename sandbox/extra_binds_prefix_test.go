@@ -156,6 +156,7 @@ func TestEnsureTaskStoppedWorkerRestartCannotRedirectExtraBindViaWorkspaceSymlin
 	var workerCreates atomic.Int32
 	var workerStarts atomic.Int32
 
+	createdNets := map[string]map[string]any{}
 	b := newExtraBindsBackend(t, DockerConfig{
 		WorkspaceRoot: wsRoot,
 		AuditRoot:     auditRoot,
@@ -172,8 +173,23 @@ func TestEnsureTaskStoppedWorkerRestartCannotRedirectExtraBindViaWorkspaceSymlin
 				"IPAM":   map[string]any{"Config": []map[string]string{{"Subnet": "172.30.0.0/16", "Gateway": "172.30.0.1"}}},
 			}})
 		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/networks/"):
-			w.WriteHeader(http.StatusNotFound)
+			name := strings.TrimPrefix(r.URL.Path, "/networks/")
+			mu.Lock()
+			spec, ok := createdNets[name]
+			mu.Unlock()
+			if !ok {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(spec)
 		case r.Method == http.MethodPost && r.URL.Path == "/networks/create":
+			var spec map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&spec)
+			if name, _ := spec["Name"].(string); name != "" {
+				mu.Lock()
+				createdNets[name] = spec
+				mu.Unlock()
+			}
 			_, _ = w.Write([]byte("{}"))
 		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/connect"):
 			w.WriteHeader(http.StatusNoContent)
@@ -211,7 +227,7 @@ func TestEnsureTaskStoppedWorkerRestartCannotRedirectExtraBindViaWorkspaceSymlin
 	}))
 
 	ctx := context.Background()
-	if _, err := b.ensureTask(ctx, "t1", nil, nil, nil, ""); err != nil {
+	if _, err := b.ensureTask(ctx, "t1", nil, nil, nil); err != nil {
 		t.Fatalf("first ensureTask: %v", err)
 	}
 
@@ -230,7 +246,7 @@ func TestEnsureTaskStoppedWorkerRestartCannotRedirectExtraBindViaWorkspaceSymlin
 	if err := os.Symlink("/usr/local/bin", filepath.Join(wsRoot, "t1", "kb")); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := b.ensureTask(ctx, "t1", nil, nil, nil, ""); err != nil {
+	if _, err := b.ensureTask(ctx, "t1", nil, nil, nil); err != nil {
 		t.Fatalf("second ensureTask (stopped-worker restart): %v", err)
 	}
 	if workerCreates.Load() != 1 {
@@ -264,8 +280,10 @@ func TestEnsureTaskConcurrentMCPWorkspaceSymlinkCannotRedirectExtraBind(t *testi
 	var mu sync.Mutex
 	var createdWorkerBinds [][]string
 	var mcpBinds []string
+	var mcpLabels map[string]string
 	var mcpReadonlyRootfs bool
 
+	createdNets := map[string]map[string]any{}
 	b := newExtraBindsBackend(t, DockerConfig{
 		WorkspaceRoot: wsRoot,
 		AuditRoot:     auditRoot,
@@ -274,6 +292,10 @@ func TestEnsureTaskConcurrentMCPWorkspaceSymlinkCannotRedirectExtraBind(t *testi
 		},
 	}, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/containers/"+budgetID+"/json":
+			mu.Lock()
+			defer mu.Unlock()
+			writeMCPInspect(w, budgetID, mcpLabels, 268435456)
 		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/containers/") && strings.HasSuffix(r.URL.Path, "/json"):
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"Mounts": []mountPair{{Type: "bind", Source: kbRoot, Destination: kbRoot}},
@@ -285,8 +307,23 @@ func TestEnsureTaskConcurrentMCPWorkspaceSymlinkCannotRedirectExtraBind(t *testi
 				"IPAM":   map[string]any{"Config": []map[string]string{{"Subnet": "172.30.0.0/16", "Gateway": "172.30.0.1"}}},
 			}})
 		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/networks/"):
-			w.WriteHeader(http.StatusNotFound)
+			name := strings.TrimPrefix(r.URL.Path, "/networks/")
+			mu.Lock()
+			spec, ok := createdNets[name]
+			mu.Unlock()
+			if !ok {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(spec)
 		case r.Method == http.MethodPost && r.URL.Path == "/networks/create":
+			var spec map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&spec)
+			if name, _ := spec["Name"].(string); name != "" {
+				mu.Lock()
+				createdNets[name] = spec
+				mu.Unlock()
+			}
 			_, _ = w.Write([]byte("{}"))
 		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/connect"):
 			w.WriteHeader(http.StatusNoContent)
@@ -295,6 +332,7 @@ func TestEnsureTaskConcurrentMCPWorkspaceSymlinkCannotRedirectExtraBind(t *testi
 		case r.Method == http.MethodPost && r.URL.Path == "/containers/create":
 			name := r.URL.Query().Get("name")
 			var spec struct {
+				Labels     map[string]string
 				HostConfig struct {
 					Binds          []string
 					ReadonlyRootfs bool
@@ -308,10 +346,11 @@ func TestEnsureTaskConcurrentMCPWorkspaceSymlinkCannotRedirectExtraBind(t *testi
 				mu.Unlock()
 				_ = json.NewEncoder(w).Encode(map[string]string{"Id": "worker-1"})
 			case strings.HasPrefix(name, "artex-mcp-"):
+				mcpLabels = spec.Labels
 				mcpBinds = spec.HostConfig.Binds
 				mcpReadonlyRootfs = spec.HostConfig.ReadonlyRootfs
 				mu.Unlock()
-				_ = json.NewEncoder(w).Encode(map[string]string{"Id": "mcp-1"})
+				_ = json.NewEncoder(w).Encode(map[string]string{"Id": budgetID})
 			default:
 				mu.Unlock()
 				_ = json.NewEncoder(w).Encode(map[string]string{"Id": "proxy-1"})
@@ -348,7 +387,7 @@ func TestEnsureTaskConcurrentMCPWorkspaceSymlinkCannotRedirectExtraBind(t *testi
 		}
 	}()
 
-	tc, err := b.ensureTask(ctx, "t1", nil, nil, nil, "")
+	tc, err := b.ensureTask(ctx, "t1", nil, nil, nil)
 	if err != nil {
 		close(stopRacer)
 		wg.Wait()
@@ -359,9 +398,9 @@ func TestEnsureTaskConcurrentMCPWorkspaceSymlinkCannotRedirectExtraBind(t *testi
 	// confined to /workspace:rw with a read-only rootfs.
 	tc.cleanupMu.Lock()
 	tc.mcps = map[string]*mcpContainer{"tools": {}}
-	epoch := tc.mcpEpoch
+	admitted := tc.admissionSnapshot()
 	tc.cleanupMu.Unlock()
-	if _, err := b.ensureMCP(ctx, tc, "tools", tc.mcps["tools"], b.cfg.MCPProfiles["tools"], epoch); err != nil {
+	if _, err := b.ensureMCP(ctx, tc, "tools", tc.mcps["tools"], b.cfg.MCPProfiles["tools"], admitted); err != nil {
 		close(stopRacer)
 		wg.Wait()
 		t.Fatalf("ensureMCP: %v", err)
@@ -371,7 +410,7 @@ func TestEnsureTaskConcurrentMCPWorkspaceSymlinkCannotRedirectExtraBind(t *testi
 	tc.cleanupMu.Lock()
 	tc.workerID = ""
 	tc.cleanupMu.Unlock()
-	if _, err := b.ensureTask(ctx, "t1", nil, nil, nil, ""); err != nil {
+	if _, err := b.ensureTask(ctx, "t1", nil, nil, nil); err != nil {
 		close(stopRacer)
 		wg.Wait()
 		t.Fatalf("second ensureTask: %v", err)

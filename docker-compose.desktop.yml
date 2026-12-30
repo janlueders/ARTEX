@@ -46,6 +46,11 @@
 # that path is deterministic regardless of the Compose project name.
 services:
   artex:
+    # The base file already passes ARTEX_FRAME_ANCESTORS into the artex
+    # service, but the overlay is also used on its own in the desktop flow;
+    # forward it explicitly so the embedding allowlist is never silently lost.
+    environment:
+      ARTEX_FRAME_ANCESTORS: ${ARTEX_FRAME_ANCESTORS:-}
     # Overrides the base artex bind mounts by container path: these three named
     # volumes replace ./data, ./keys and ./skills. pgdata and everything else are
     # inherited from the base file unchanged.
@@ -53,26 +58,6 @@ services:
       - data:/app/data
       - keys:/app/keys
       - skills:/app/skills
-      # Share the per-task workspace and egress-audit dirs with artex-runner as
-      # named volumes. WITHOUT THIS, the panel writes task/intent dirs into the
-      # `data` named volume while artex-runner (below, unoverridden by the base
-      # file) still reads the host bind ./data/tasks, so the worker's /workspace
-      # is a different, empty directory and every exec dies with:
-      #   chdir to cwd "/workspace/i<N>": no such file or directory
-      # These submounts win over data:/app/data for their target paths.
-      - tasks:/app/data/tasks
-      - egress-audit:/app/data/egress-audit
-
-  artex-runner:
-    # Replace the base file's host binds (./data/tasks, ./data/egress-audit) with
-    # the SAME named volumes the panel uses, at the SAME container paths. The
-    # runner's workspace auto-detect then resolves /app/data/tasks to the shared
-    # volume, so the worker bind (/workspace) points at the files the panel wrote.
-    # The docker.sock mount is repeated so it survives the override merge.
-    volumes:
-      - /var/run/docker.sock:/var/run/docker.sock
-      - tasks:/app/data/tasks
-      - egress-audit:/app/data/egress-audit
 
   artex-runner:
     # Replace the base file's ./data/tasks and ./data/egress-audit host binds with the
@@ -82,6 +67,8 @@ services:
     volumes: !override
       - ${ARTEX_DOCKER_SOCK:-/var/run/docker.sock}:/var/run/docker.sock
       - data:/app/data
+      # The runner shares the panel's skills volume read-only into every worker.
+      - skills:/app/skills:ro
     environment:
       # The worker's /workspace is bind-mounted by the runner from this absolute path
       # on the Docker VM (where Docker Desktop stores the pinned `artex_data` volume),
@@ -97,5 +84,3 @@ volumes:
     name: artex_data
   keys:
   skills:
-  tasks:
-  egress-audit:

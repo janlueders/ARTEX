@@ -4,7 +4,6 @@ import * as React from "react";
 
 import Link from "next/link";
 
-import { useQuery } from "@tanstack/react-query";
 import { BuildingIcon, CheckIcon, ChevronsUpDown, LayersIcon } from "lucide-react";
 
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
@@ -22,7 +21,7 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 import { SidebarMenu, SidebarMenuButton, SidebarMenuItem, useSidebar } from "@/components/ui/sidebar";
 import { t } from "@/i18n";
 import { api } from "@/lib/api";
-import { queryKeys } from "@/lib/query/keys";
+import type { Company } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import { useCompanyStore } from "@/stores/company/company-store";
 
@@ -36,19 +35,31 @@ export function CompanySwitcher() {
   const setCompany = useCompanyStore((s) => s.setCompany);
 
   const [open, setOpen] = React.useState(false);
-  const companiesQuery = useQuery({ queryKey: queryKeys.companies(), queryFn: api.companies });
-  const companies = companiesQuery.data ?? [];
-  const error = companiesQuery.isError;
+  const [companies, setCompanies] = React.useState<Company[]>([]);
+  const [error, setError] = React.useState<string | null>(null);
 
   // Loaded on mount for the trigger label, and again on open and after a switch
   // so a company created on the assets page shows up without a reload. open and
   // companyId are triggers here, hence the voids.
-  const refetchCompanies = companiesQuery.refetch;
   React.useEffect(() => {
     void open;
     void companyId;
-    void refetchCompanies({ cancelRefetch: false });
-  }, [open, companyId, refetchCompanies]);
+    let disposed = false;
+    api
+      .companies()
+      .then((rows) => {
+        if (disposed) return;
+        setCompanies(rows);
+        setError(null);
+      })
+      .catch((e) => {
+        if (disposed) return;
+        setError(String((e as Error)?.message ?? e));
+      });
+    return () => {
+      disposed = true;
+    };
+  }, [open, companyId]);
 
   const active = companyId === null ? null : (companies.find((c) => c.id === companyId) ?? null);
 
@@ -80,7 +91,7 @@ export function CompanySwitcher() {
                   <LayersIcon className="size-4" />
                 </div>
               )}
-              <div className="grid flex-1 text-left leading-tight">
+              <div className="grid flex-1 text-start leading-tight">
                 <span className="truncate font-medium text-sm">{companyName || t("All companies")}</span>
                 <span className="truncate text-muted-foreground text-xs">
                   {companyId === null
@@ -90,7 +101,7 @@ export function CompanySwitcher() {
                       : t("Company")}
                 </span>
               </div>
-              <ChevronsUpDown className="ml-auto size-4 shrink-0 opacity-60" />
+              <ChevronsUpDown className="ms-auto size-4 shrink-0 opacity-60" />
             </SidebarMenuButton>
           </PopoverTrigger>
           <PopoverContent className="w-64 p-0" align="start">

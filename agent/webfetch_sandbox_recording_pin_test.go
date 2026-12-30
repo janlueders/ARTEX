@@ -50,7 +50,7 @@ func TestSandboxRecordingProxyUpstreamDialObeysThePolicy(t *testing.T) {
 		client := &http.Client{Timeout: 15 * time.Second, Transport: &http.Transport{
 			Proxy:             http.ProxyURL(pu),
 			DisableKeepAlives: true,
-			DialContext:       sandboxScopeDialContextDynamic("WebFetch", func(context.Context) *sandbox.EgressPolicy { return pol }, nil, "", hop),
+			DialContext:       sandboxScopeDialContextDynamic("WebFetch", func(context.Context) *sandbox.EgressPolicy { return pol }, hop, nil),
 		}}
 		resp, err := client.Get("http://localhost:" + port + "/secret")
 		if err != nil {
@@ -119,7 +119,7 @@ func TestSandboxRecordingProxyUpstreamDialObeysThePolicy(t *testing.T) {
 		current.Store(policyFor("first.test", "second.test"))
 		client := &http.Client{Timeout: 15 * time.Second, Transport: &http.Transport{
 			Proxy:       http.ProxyURL(pu),
-			DialContext: sandboxScopeDialContextDynamic("WebFetch", func(context.Context) *sandbox.EgressPolicy { return current.Load() }, nil, "", hop),
+			DialContext: sandboxScopeDialContextDynamic("WebFetch", func(context.Context) *sandbox.EgressPolicy { return current.Load() }, hop, nil),
 		}}
 		defer client.CloseIdleConnections()
 		get := func(host string) (status int, body string, reused bool) {
@@ -174,5 +174,109 @@ func TestSandboxRecordingProxyUpstreamDialObeysThePolicy(t *testing.T) {
 		if resolved.Load() == 0 {
 			t.Fatal("the task egress policy was not asked for the recording proxy's upstream connection")
 		}
+	})
+}
+
+func TestWebFetchRecordingProxyAttributesTaskID(t *testing.T) {
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "hello "+r.URL.Path)
+	}))
+	defer target.Close()
+
+	tr := registerRealRecordingProxy(t)
+	waitExchange := func(t *testing.T, wantURL, wantTask string) string {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			var id, gotTask string
+			if err := tr.DB().QueryRow(`SELECT id, task_id FROM exchanges WHERE url=?`, wantURL).Scan(&id, &gotTask); err == nil {
+				if gotTask != wantTask {
+					t.Fatalf("exchange %s for %s has task_id=%q, want %q", id, wantURL, gotTask, wantTask)
+				}
+				return id
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for exchange %s", wantURL)
+		return ""
+	}
+
+	t.Run("sandbox_required_pin_upstream", func(t *testing.T) {
+		SetSandboxExecutor(&SandboxExecutor{Mode: sandbox.ModeRequired})
+		t.Cleanup(func() { SetSandboxExecutor(nil) })
+
+		ctx := WithRunInfo(context.Background(), RunInfo{TaskID: 42})
+		ctx = WithSandboxRunInfo(ctx, SandboxRunInfo{
+			TaskID:     "42",
+			ScopeCIDRs: []string{"127.0.0.1/32"},
+		})
+		wf := NewWebFetchTool(ctx, tr.ProxyAddr(), tr.CACertPath())
+		urlStr := target.URL + "/sandbox-wf"
+		res, err := wf.Call(ctx, []byte(`{"url":"`+urlStr+`"}`), nil)
+		if err != nil || res.IsError {
+			t.Fatalf("WebFetch sandbox call failed: err=%v isErr=%v out=%q", err, res.IsError, res.Flatten())
+		}
+		id := waitExchange(t, urlStr, "42")
+		if ok, err := tr.ExchangeExistsForTask(context.Background(), 42, id); err != nil || !ok {
+			t.Fatalf("ExchangeExistsForTask(42, %s) = (%v, %v), want true", id, ok, err)
+		}
+		if ok, err := tr.ExchangeExistsForTask(context.Background(), 99, id); err != nil || ok {
+			t.Fatalf("ExchangeExistsForTask(99, %s) = (%v, %v), want false", id, ok, err)
+		}
+	})
+
+	t.Run("local_nonsandbox_task_proxy_url", func(t *testing.T) {
+		SetSandboxExecutor(nil)
+		ctx := WithRunInfo(context.Background(), RunInfo{TaskID: 55})
+		wf := NewWebFetchTool(ctx, tr.ProxyAddr(), tr.CACertPath())
+		urlStr := target.URL + "/local-wf"
+		res, err := wf.Call(ctx, []byte(`{"url":"`+urlStr+`"}`), nil)
+		if err != nil || res.IsError {
+			t.Fatalf("WebFetch local call failed: err=%v isErr=%v out=%q", err, res.IsError, res.Flatten())
+		}
+		id := waitExchange(t, urlStr, "55")
+		if ok, err := tr.ExchangeExistsForTask(context.Background(), 55, id); err != nil || !ok {
+			t.Fatalf("ExchangeExistsForTask(55, %s) = (%v, %v), want true", id, ok, err)
+		}
+		if ok, err := tr.ExchangeExistsForTask(context.Background(), 99, id); err != nil || ok {
+			t.Fatalf("ExchangeExistsForTask(99, %s) = (%v, %v), want false", id, ok, err)
+		}
+	})
+
+	t.Run("panel_proxy_url_standalone_and_upgraded_for_task_and_sandbox", func(t *testing.T) {
+		SetSandboxExecutor(nil)
+		// Standalone chat (no taskID) with PanelProxyURL succeeds under default RequireAuth.
+		standaloneWF := NewWebFetchTool(context.Background(), tr.PanelProxyURL(), tr.CACertPath())
+		standaloneURL := target.URL + "/standalone-panel-wf"
+		res, err := standaloneWF.Call(context.Background(), []byte(`{"url":"`+standaloneURL+`"}`), nil)
+		if err != nil || res.IsError {
+			t.Fatalf("standalone WebFetch with PanelProxyURL failed: err=%v isErr=%v out=%q", err, res.IsError, res.Flatten())
+		}
+		waitExchange(t, standaloneURL, "")
+
+		// Retest / task-attributed non-sandbox call upgrades PanelProxyURL to TaskProxyURL.
+		retestCtx := WithTrafficTaskID(context.Background(), "retest-55")
+		retestWF := NewWebFetchTool(retestCtx, tr.PanelProxyURL(), tr.CACertPath())
+		retestURL := target.URL + "/retest-panel-wf"
+		res, err = retestWF.Call(retestCtx, []byte(`{"url":"`+retestURL+`"}`), nil)
+		if err != nil || res.IsError {
+			t.Fatalf("retest WebFetch with PanelProxyURL failed: err=%v isErr=%v out=%q", err, res.IsError, res.Flatten())
+		}
+		waitExchange(t, retestURL, "retest-55")
+
+		// Sandbox-required call with PanelProxyURL still matches SandboxProxyHop and pins upstream.
+		SetSandboxExecutor(&SandboxExecutor{Mode: sandbox.ModeRequired})
+		t.Cleanup(func() { SetSandboxExecutor(nil) })
+		sbCtx := WithSandboxRunInfo(WithTrafficTaskID(context.Background(), "retest-56"), SandboxRunInfo{
+			TaskID:     "retest-56",
+			ScopeCIDRs: []string{"127.0.0.1/32"},
+		})
+		sbWF := NewWebFetchTool(sbCtx, tr.PanelProxyURL(), tr.CACertPath())
+		sbURL := target.URL + "/sandbox-panel-wf"
+		res, err = sbWF.Call(sbCtx, []byte(`{"url":"`+sbURL+`"}`), nil)
+		if err != nil || res.IsError {
+			t.Fatalf("sandbox WebFetch with PanelProxyURL failed: err=%v isErr=%v out=%q", err, res.IsError, res.Flatten())
+		}
+		waitExchange(t, sbURL, "retest-56")
 	})
 }

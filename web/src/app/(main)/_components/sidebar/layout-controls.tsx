@@ -1,13 +1,12 @@
 "use client";
 
-import type { ReactNode } from "react";
-
-import { useQuery } from "@tanstack/react-query";
+import { type ComponentRef, type ReactNode, useEffect, useId, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Label } from "@/components/ui/label";
 import { Popover, PopoverAnchor, PopoverContent } from "@/components/ui/popover";
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { focusSidebarTrigger } from "@/components/ui/sidebar";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { LOCALES, type Locale, locale, setLocale, t } from "@/i18n";
 import { api } from "@/lib/api";
@@ -24,16 +23,7 @@ import { PREFERENCE_DEFAULTS } from "@/lib/preferences/preferences-config";
 import { persistPreference } from "@/lib/preferences/preferences-storage";
 import { THEME_PRESET_OPTIONS, type ThemeMode, type ThemePreset } from "@/lib/preferences/theme";
 import { applyThemePreset } from "@/lib/preferences/theme-utils";
-import { queryKeys } from "@/lib/query/keys";
 import { usePreferencesStore } from "@/stores/preferences/preferences-provider";
-
-function versionOf(h: Awaited<ReturnType<typeof api.health>> | undefined) {
-  const v = (h?.version ?? "").replace(/^v(?=\d)/, "");
-  // A local "dev" build still identifies its source revision when the Go
-  // VCS stamp (or -X main.revision) is present.
-  const commit = h?.build?.commit ?? "";
-  return v === "dev" && commit ? `${v} (${commit.slice(0, 7)})` : v;
-}
 
 // The preferences panel. It has no button of its own: the sidebar profile menu
 // opens it and the profile button is its anchor (children).
@@ -48,14 +38,24 @@ export function LayoutControls({
   readonly side?: "right" | "top";
   readonly children: ReactNode;
 }) {
-  const version =
-    useQuery({
-      queryKey: queryKeys.health(),
-      queryFn: api.health,
-      enabled: open,
-      staleTime: (query) => (versionOf(query.state.data) ? Number.POSITIVE_INFINITY : 0),
-      select: versionOf,
-    }).data ?? "";
+  const id = useId();
+  // The profile button is an anchor, so Radix has no popover trigger to refocus on Escape.
+  const restoreFocus = useRef(false);
+  const profileButton = useRef<ComponentRef<typeof PopoverAnchor>>(null);
+  const [version, setVersion] = useState("");
+  useEffect(() => {
+    if (!open || version) return;
+    api
+      .health()
+      .then((h) => {
+        const v = (h.version ?? "").replace(/^v(?=\d)/, "");
+        // A local "dev" build still identifies its source revision when the Go
+        // VCS stamp (or -X main.revision) is present.
+        const commit = h.build?.commit ?? "";
+        setVersion(v === "dev" && commit ? `${v} (${commit.slice(0, 7)})` : v);
+      })
+      .catch(() => setVersion(""));
+  }, [open, version]);
   const themeMode = usePreferencesStore((s) => s.themeMode);
   const resolvedThemeMode = usePreferencesStore((s) => s.resolvedThemeMode);
   const setThemeMode = usePreferencesStore((s) => s.setThemeMode);
@@ -131,18 +131,45 @@ export function LayoutControls({
 
   return (
     <Popover open={open} onOpenChange={onOpenChange}>
-      <PopoverAnchor asChild>{children}</PopoverAnchor>
-      <PopoverContent side={side} align="end" sideOffset={16} className="max-h-[calc(100svh-1rem)] overflow-y-auto">
+      <PopoverAnchor ref={profileButton} asChild>
+        {children}
+      </PopoverAnchor>
+      <PopoverContent
+        onEscapeKeyDown={() => {
+          restoreFocus.current = true;
+        }}
+        onCloseAutoFocus={(event) => {
+          if (!restoreFocus.current) return;
+          restoreFocus.current = false;
+          event.preventDefault();
+          const button = profileButton.current;
+          if (button?.closest("[inert]")) focusSidebarTrigger(button);
+          else button?.focus();
+        }}
+        side={side}
+        align="end"
+        sideOffset={16}
+        collisionPadding={8}
+        className="max-h-(--radix-popover-content-available-height) max-w-(--radix-popover-content-available-width) overflow-y-auto"
+        aria-labelledby={`${id}-title`}
+        aria-describedby={`${id}-description`}
+      >
         <div className="flex flex-col gap-5">
           <div className="space-y-1.5">
-            <h4 className="font-medium text-sm leading-none">{t("Preferences")}</h4>
-            <p className="text-muted-foreground text-xs">{t("Customize your dashboard layout preferences.")}</p>
+            <h4 id={`${id}-title`} className="font-medium text-sm leading-none">
+              {t("Preferences")}
+            </h4>
+            <p id={`${id}-description`} className="text-muted-foreground text-xs">
+              {t("Customize your dashboard layout preferences.")}
+            </p>
           </div>
-          <div className="space-y-3 **:data-[slot=toggle-group]:w-full **:data-[slot=toggle-group-item]:flex-1 **:data-[slot=toggle-group-item]:text-xs">
+          <div className="space-y-3 **:data-[slot=toggle-group]:w-full **:data-[slot=toggle-group-item]:flex-1 **:data-[slot=toggle-group-item]:text-xs **:data-[slot=toggle-group-item]:aria-checked:bg-popover-foreground **:data-[slot=toggle-group-item]:aria-checked:text-popover">
             <div className="space-y-1">
-              <Label className="font-medium text-xs">{t("Language")}</Label>
+              <Label htmlFor={`${id}-language`} className="font-medium text-xs">
+                {t("Language")}
+              </Label>
               <Select value={locale} onValueChange={(v: string) => v && setLocale(v as Locale)}>
-                <SelectTrigger size="sm" className="w-full text-xs" aria-label={t("Language")}>
+                <SelectTrigger id={`${id}-language`} size="sm" className="w-full text-xs">
                   <SelectValue placeholder={t("Language")} />
                 </SelectTrigger>
                 <SelectContent>
@@ -158,9 +185,11 @@ export function LayoutControls({
             </div>
 
             <div className="space-y-1">
-              <Label className="font-medium text-xs">{t("Theme Preset")}</Label>
+              <Label htmlFor={`${id}-preset`} className="font-medium text-xs">
+                {t("Theme Preset")}
+              </Label>
               <Select value={themePreset} onValueChange={onThemePresetChange}>
-                <SelectTrigger size="sm" className="w-full text-xs">
+                <SelectTrigger id={`${id}-preset`} size="sm" className="w-full text-xs">
                   <SelectValue placeholder={t("Preset")} />
                 </SelectTrigger>
                 <SelectContent>
@@ -183,9 +212,11 @@ export function LayoutControls({
             </div>
 
             <div className="space-y-1">
-              <Label className="font-medium text-xs">{t("Fonts")}</Label>
+              <Label htmlFor={`${id}-font`} className="font-medium text-xs">
+                {t("Fonts")}
+              </Label>
               <Select value={font} onValueChange={onFontChange}>
-                <SelectTrigger size="sm" className="w-full text-xs">
+                <SelectTrigger id={`${id}-font`} size="sm" className="w-full text-xs">
                   <SelectValue placeholder={t("Select font")} />
                 </SelectTrigger>
                 <SelectContent>
@@ -201,8 +232,11 @@ export function LayoutControls({
             </div>
 
             <div className="space-y-1">
-              <Label className="font-medium text-xs">{t("Theme Mode")}</Label>
+              <div id={`${id}-mode`} className="select-none font-medium text-xs leading-none">
+                {t("Theme Mode")}
+              </div>
               <ToggleGroup
+                aria-labelledby={`${id}-mode`}
                 size="sm"
                 spacing={0}
                 variant="outline"
@@ -223,8 +257,11 @@ export function LayoutControls({
             </div>
 
             <div className="space-y-1">
-              <Label className="font-medium text-xs">{t("Page Layout")}</Label>
+              <div id={`${id}-layout`} className="select-none font-medium text-xs leading-none">
+                {t("Page Layout")}
+              </div>
               <ToggleGroup
+                aria-labelledby={`${id}-layout`}
                 size="sm"
                 spacing={0}
                 variant="outline"
@@ -242,8 +279,11 @@ export function LayoutControls({
             </div>
 
             <div className="space-y-1">
-              <Label className="font-medium text-xs">{t("Navbar Behavior")}</Label>
+              <div id={`${id}-navbar`} className="select-none font-medium text-xs leading-none">
+                {t("Navbar Behavior")}
+              </div>
               <ToggleGroup
+                aria-labelledby={`${id}-navbar`}
                 size="sm"
                 spacing={0}
                 variant="outline"
@@ -261,8 +301,11 @@ export function LayoutControls({
             </div>
 
             <div className="space-y-1">
-              <Label className="font-medium text-xs">{t("Sidebar Style")}</Label>
+              <div id={`${id}-sidebar`} className="select-none font-medium text-xs leading-none">
+                {t("Sidebar Style")}
+              </div>
               <ToggleGroup
+                aria-labelledby={`${id}-sidebar`}
                 size="sm"
                 spacing={0}
                 variant="outline"
@@ -283,8 +326,11 @@ export function LayoutControls({
             </div>
 
             <div className="space-y-1">
-              <Label className="font-medium text-xs">{t("Sidebar Collapse Mode")}</Label>
+              <div id={`${id}-collapse`} className="select-none font-medium text-xs leading-none">
+                {t("Sidebar Collapse Mode")}
+              </div>
               <ToggleGroup
+                aria-labelledby={`${id}-collapse`}
                 size="sm"
                 spacing={0}
                 variant="outline"

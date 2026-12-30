@@ -239,6 +239,11 @@ func TestExportEgressGuardScopeToLists(t *testing.T) {
 		db.SkipPGUnavailable(t, err)
 	}
 	t.Cleanup(func() { _ = pg.Close() })
+	// This test describes the task's own scope, so the built-in global
+	// allowlist is switched off.
+	if err := pg.SetSetting("global_egress_allow", ""); err != nil {
+		t.Fatalf("disable global egress allowlist: %v", err)
+	}
 
 	sfx := strconv.FormatInt(time.Now().UnixNano(), 36)
 	opDom := "cli-op-" + sfx + ".test"

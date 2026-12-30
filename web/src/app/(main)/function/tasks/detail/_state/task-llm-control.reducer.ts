@@ -1,3 +1,12 @@
+import {
+  createRequests,
+  isRequestAction,
+  type RequestAction,
+  type Requests,
+  requestReducer,
+} from "@/lib/reducers/request";
+import { setSlice } from "@/lib/reducers/slice";
+
 /** Editable copy of the task's LLM profile chain, reset from the task whenever the popover opens. */
 export type TaskLLMDraft = {
   profileIDs: string[];
@@ -8,9 +17,11 @@ export type TaskLLMDraft = {
 export type TaskLLMControlState = {
   open: boolean;
   draft: TaskLLMDraft;
+  requests: Requests<"save">;
 };
 
 export type TaskLLMControlAction =
+  | RequestAction<"save">
   | { type: "openChanged"; open: boolean }
   | { type: "draftReset"; draft: TaskLLMDraft }
   | { type: "profileIDsChanged"; profileIDs: string[] }
@@ -18,10 +29,11 @@ export type TaskLLMControlAction =
   | { type: "activeProfileChanged"; activeProfileID: string };
 
 export function initTaskLLMControlState(draft: TaskLLMDraft): TaskLLMControlState {
-  return { open: false, draft };
+  return { open: false, draft, requests: createRequests(["save"]) };
 }
 
 export function taskLLMControlReducer(state: TaskLLMControlState, action: TaskLLMControlAction): TaskLLMControlState {
+  if (isRequestAction<"save">(action)) return setSlice(state, "requests", requestReducer(state.requests, action));
   switch (action.type) {
     case "openChanged":
       return { ...state, open: action.open };

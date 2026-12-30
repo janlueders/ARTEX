@@ -13,6 +13,7 @@ import (
 )
 
 func TestWorkspaceDeniesDeleteStaging(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	s := newTestWorkspaceServer(dir)
 	const stage = "traffic/_delete_staging/hosts-123"
@@ -43,6 +44,7 @@ func TestWorkspaceDeniesDeleteStaging(t *testing.T) {
 }
 
 func TestWorkspaceListHidesPrivateTrees(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	s := newTestWorkspaceServer(dir)
 	for _, path := range append(slices.Clone(workspaceDeniedPrefixes), "traffic/host", "traffic/_delete_staging-note") {
@@ -73,6 +75,7 @@ func TestWorkspaceListHidesPrivateTrees(t *testing.T) {
 }
 
 func TestWorkspaceDeniesPlatformPaths(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	for _, p := range []string{"traffic/_ca", "traffic/_index", "traffic/host", "other"} {
 		if err := os.MkdirAll(filepath.Join(dir, p), 0o755); err != nil {
@@ -114,6 +117,7 @@ func TestWorkspaceDeniesPlatformPaths(t *testing.T) {
 }
 
 func TestWorkspacePathDenied(t *testing.T) {
+	t.Parallel()
 	root := filepath.Clean("/data")
 	for _, tc := range []struct {
 		path string
@@ -137,6 +141,7 @@ func TestWorkspacePathDenied(t *testing.T) {
 // capture CA key and the exchange index with it, and the blob store is as
 // internal as the index. Neither is reachable through the file manager.
 func TestWorkspaceDeleteKeepsPlatformPathsAndBlobsAreDenied(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	for _, p := range []string{"traffic/_ca", "traffic/_index", "traffic/_blobs/sha256/ab", "traffic/host", "other/sub"} {
 		if err := os.MkdirAll(filepath.Join(dir, p), 0o755); err != nil {
@@ -211,6 +216,7 @@ func TestWorkspaceDeleteKeepsPlatformPathsAndBlobsAreDenied(t *testing.T) {
 // (_resolver/resolv.conf), and capture CA certs. The workspace file manager
 // must reject listing, reading, writing, creating dirs, and deleting inside it.
 func TestWorkspaceDeniesEgressAuditAndResolverFile(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	resolverDir := filepath.Join(dir, "egress-audit", "_resolver")
 	if err := os.MkdirAll(resolverDir, 0o755); err != nil {
@@ -267,5 +273,47 @@ func TestWorkspaceDeniesEgressAuditAndResolverFile(t *testing.T) {
 	got, err := os.ReadFile(resolverPath)
 	if err != nil || string(got) != orig {
 		t.Fatalf("resolver file was modified or removed: content=%q err=%v", got, err)
+	}
+}
+
+func TestWorkspaceDeniesInternalServerDirs(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	s := newTestWorkspaceServer(dir)
+	targets := []string{
+		"transcripts/session.jsonl",
+		"noa/state.json",
+		"exec-scripts/run.sh",
+		".exec-permissions-v1/cache.json",
+	}
+	for _, rel := range targets {
+		mustWriteFile(t, filepath.Join(dir, rel), "internal-secret")
+	}
+	for _, rel := range []string{
+		"transcripts",
+		"TRANSCRIPTS/session.jsonl",
+		"transcripts./session.jsonl",
+		"noa",
+		"noa/state.json",
+		"exec-scripts",
+		"exec-scripts/run.sh",
+		".exec-permissions-v1",
+		".exec-permissions-v1/cache.json",
+	} {
+		if _, ok := s.wsResolveConfined(rel); ok {
+			t.Errorf("wsResolveConfined(%q) succeeded, want refusal", rel)
+		}
+		if rec := wsDo(t, "GET", "/api/workspace/read?path="+url.QueryEscape(rel), s.wsRead); rec.Code != http.StatusBadRequest {
+			t.Errorf("read %q: status=%d, want 400", rel, rec.Code)
+		}
+		if rec := doJSONReq(t, "POST", "/api/workspace/write", map[string]string{"path": rel, "content": "overwrite"}, s.wsWrite); rec.Code != http.StatusBadRequest {
+			t.Errorf("write %q: status=%d, want 400", rel, rec.Code)
+		}
+	}
+	for _, rel := range targets {
+		got, err := os.ReadFile(filepath.Join(dir, rel))
+		if err != nil || string(got) != "internal-secret" {
+			t.Fatalf("%s modified: content=%q err=%v", rel, got, err)
+		}
 	}
 }

@@ -11,10 +11,14 @@ import (
 
 type captureCARunner struct{ got []sandbox.ExecRequest }
 
+func (r *captureCARunner) CancelExec(context.Context, string, string) error { return nil }
+
 func (r *captureCARunner) Exec(_ context.Context, _ string, req sandbox.ExecRequest) (sandbox.ExecResponse, error) {
 	r.got = append(r.got, req)
 	return sandbox.ExecResponse{}, nil
 }
+
+func (r *captureRunner) CancelExec(context.Context, string, string) error { return nil }
 
 // Each exec request carries the recording CA and the capture token while
 // capture is on, and no capture state while it is off or without a token.

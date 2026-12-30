@@ -4,7 +4,6 @@ import * as React from "react";
 
 import Link from "next/link";
 
-import { keepPreviousData, useQuery } from "@tanstack/react-query";
 import { ArrowUpRightIcon, ChevronLeftIcon, ChevronRightIcon } from "lucide-react";
 
 import { FindingRetestPanel } from "@/components/finding-retest-panel";
@@ -17,8 +16,6 @@ import { Separator } from "@/components/ui/separator";
 import { Skeleton } from "@/components/ui/skeleton";
 import { t } from "@/i18n";
 import { api } from "@/lib/api";
-import { POLL } from "@/lib/query/client";
-import { queryKeys } from "@/lib/query/keys";
 import type { Finding } from "@/lib/types";
 
 import { initialRetestsTabState, PAGE_SIZE, retestsTabReducer } from "../_state/retests-tab.reducer";
@@ -29,32 +26,41 @@ function findingLabel(finding: Finding) {
 
 export function RetestsTab({ taskId }: { taskId: string }) {
   const [state, dispatch] = React.useReducer(retestsTabReducer, initialRetestsTabState);
-  const { selectedId } = state;
+  const { selectedId, refreshVersion } = state;
   const { page } = state.pagination;
+  const { data, error } = state.list;
+  const refresh = React.useCallback(() => dispatch({ type: "refreshRequested" }), []);
 
   // Only this task's own findings, including those without graph nodes.
-  // Fetch history only for the selection.
-  const list = useQuery({
-    queryKey: queryKeys.findingsPage({ task: taskId, page, pageSize: PAGE_SIZE, sort: "time" }),
-    queryFn: () => api.findingsPage({ task: taskId, page, pageSize: PAGE_SIZE, sort: "time" }),
-    placeholderData: keepPreviousData,
-    refetchInterval: 3000,
-    ...POLL,
-  });
-  const { data, refetch } = list;
-  const error = list.isError ? list.error.message : "";
-  const refresh = React.useCallback(() => void refetch(), [refetch]);
-  const lastPage = data ? Math.max(1, Math.ceil(data.total / PAGE_SIZE)) : page;
-  const outOfRange = data?.page === page && page > lastPage;
-
+  // Fetch history only for the selection, and wait for each poll to finish.
   React.useEffect(() => {
-    if (!list.isPlaceholderData && !list.isFetching && list.isSuccess && data?.page === page) {
-      if (page > lastPage) dispatch({ type: "pagination/pageChanged", page: lastPage });
-      else dispatch({ type: "pageLoaded", items: data.items });
+    let disposed = false;
+    let timer: ReturnType<typeof setTimeout>;
+    async function load() {
+      try {
+        const result = await api.findingsPage({ task: taskId, page, pageSize: PAGE_SIZE, sort: "time" });
+        if (disposed) return;
+        const lastPage = Math.max(1, Math.ceil(result.total / PAGE_SIZE));
+        if (page > lastPage) {
+          dispatch({ type: "pagination/pageChanged", page: lastPage });
+          return;
+        }
+        dispatch({ type: "pageLoaded", data: result });
+      } catch (e) {
+        if (!disposed) dispatch({ type: "loadFailed", error: (e as Error).message });
+      } finally {
+        if (!disposed) timer = setTimeout(() => void load(), 3000);
+      }
     }
-  }, [list.isPlaceholderData, list.isFetching, list.isSuccess, data, page, lastPage]);
+    void refreshVersion; // Refresh triage immediately after a retest completes.
+    void load();
+    return () => {
+      disposed = true;
+      clearTimeout(timer);
+    };
+  }, [taskId, page, refreshVersion]);
 
-  const loaded = data?.page === page && !outOfRange;
+  const loaded = data?.page === page;
   const findings = loaded ? data.items : [];
   const selected = findings.find((finding) => finding.id === selectedId);
 
@@ -88,7 +94,7 @@ export function RetestsTab({ taskId }: { taskId: string }) {
                 {index > 0 ? <Separator className="my-1" /> : null}
                 <Button
                   variant={finding.id === selectedId ? "secondary" : "ghost"}
-                  className="h-auto w-full shrink-0 flex-col items-start gap-2 whitespace-normal py-3 text-left"
+                  className="h-auto w-full shrink-0 flex-col items-start gap-2 whitespace-normal py-3 text-start"
                   aria-label={t("Select vulnerability: {name}", { name: findingLabel(finding) })}
                   aria-pressed={finding.id === selectedId}
                   onClick={() => dispatch({ type: "findingSelected", id: finding.id })}

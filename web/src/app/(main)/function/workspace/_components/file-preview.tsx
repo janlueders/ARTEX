@@ -186,7 +186,7 @@ export function WorkspaceTextPreview({
         </p>
       )}
       <div className="relative min-h-0 flex-1">
-        <div className="absolute top-2 right-5 z-10 flex items-center gap-1 rounded-md border bg-background/95 p-0.5 shadow-xs">
+        <div className="absolute top-2 end-5 z-10 flex items-center gap-1 rounded-md border bg-background/95 p-0.5 shadow-xs">
           {langLabel && (
             <Badge variant="secondary" className="px-1.5 py-0 font-mono text-[10px]">
               {langLabel}
@@ -232,15 +232,15 @@ export function WorkspaceTextPreview({
                 // biome-ignore lint/suspicious/noArrayIndexKey: a line of a file is identified by its line number.
                 key={index}
                 data-line={index + 1}
-                className="grid min-w-0 grid-cols-[3rem_minmax(0,1fr)] leading-relaxed before:sticky before:left-0 before:self-stretch before:border-r before:bg-background before:px-2 before:text-right before:text-muted-foreground/60 before:content-[attr(data-line)]"
+                className="grid min-w-0 grid-cols-[3rem_minmax(0,1fr)] leading-relaxed before:sticky before:start-0 before:self-stretch before:border-e before:bg-background before:px-2 before:text-end before:text-muted-foreground/60 before:content-[attr(data-line)]"
               >
-                <code className={cn("min-h-[1lh] min-w-0 pr-12 pl-3 [tab-size:4]", whitespace)}>
+                <code className={cn("min-h-[1lh] min-w-0 pe-12 ps-3 [tab-size:4]", whitespace)}>
                   <HighlightedLine line={line} lang={lang} />
                 </code>
               </div>
             ))
           ) : (
-            <pre className={cn("pr-12 pl-4 leading-relaxed [tab-size:4]", whitespace)}>{displayContent}</pre>
+            <pre className={cn("pe-12 ps-4 leading-relaxed [tab-size:4]", whitespace)}>{displayContent}</pre>
           )}
         </div>
       </div>
@@ -296,8 +296,8 @@ const markdownComponents: Components = {
   h3: ({ node, ...p }) => <h3 className="mt-4 mb-2 font-semibold text-base" {...p} />,
   h4: ({ node, ...p }) => <h4 className="mt-3 mb-1.5 font-semibold text-foreground/90 text-sm" {...p} />,
   p: ({ node, ...p }) => <p className="my-2.5 leading-7" {...p} />,
-  ul: ({ node, ...p }) => <ul className="my-2.5 list-disc space-y-1 pl-6" {...p} />,
-  ol: ({ node, ...p }) => <ol className="my-2.5 list-decimal space-y-1 pl-6" {...p} />,
+  ul: ({ node, ...p }) => <ul className="my-2.5 list-disc space-y-1 ps-6" {...p} />,
+  ol: ({ node, ...p }) => <ol className="my-2.5 list-decimal space-y-1 ps-6" {...p} />,
   li: ({ node, ...p }) => <li className="leading-relaxed" {...p} />,
   strong: ({ node, ...p }) => <strong className="font-semibold text-foreground" {...p} />,
   a: ({ node, ...p }) => (
@@ -311,7 +311,7 @@ const markdownComponents: Components = {
   hr: () => <hr className="my-5 border-border" />,
   blockquote: ({ node, ...p }) => (
     <blockquote
-      className="my-3 rounded-r-md border-primary/40 border-l-4 bg-muted/40 px-4 py-2 text-muted-foreground italic"
+      className="my-3 rounded-e-md border-primary/40 border-s-4 bg-muted/40 px-4 py-2 text-muted-foreground italic"
       {...p}
     />
   ),
@@ -331,13 +331,13 @@ const markdownComponents: Components = {
   ),
   table: ({ node, ...p }) => (
     <div className="my-3 overflow-x-auto rounded-md border">
-      <table className="w-full border-collapse text-left text-xs" {...p} />
+      <table className="w-full border-collapse text-start text-xs" {...p} />
     </div>
   ),
   thead: ({ node, ...p }) => <thead className="bg-muted/60" {...p} />,
   tr: ({ node, ...p }) => <tr className="border-b last:border-b-0 hover:bg-muted/30" {...p} />,
-  th: ({ node, ...p }) => <th className="border-r px-3 py-2 font-semibold last:border-r-0" {...p} />,
-  td: ({ node, ...p }) => <td className="border-r px-3 py-2 align-top last:border-r-0" {...p} />,
+  th: ({ node, ...p }) => <th className="border-e px-3 py-2 font-semibold last:border-e-0" {...p} />,
+  td: ({ node, ...p }) => <td className="border-e px-3 py-2 align-top last:border-e-0" {...p} />,
   img: ({ node, src, alt, ...p }) => {
     const raw = typeof src === "string" ? src : undefined;
     const safe = sameOriginImageSrc(raw, typeof window === "undefined" ? undefined : window.location.origin);
@@ -348,7 +348,7 @@ const markdownComponents: Components = {
     const href = httpHref(raw);
     const label = (
       <>
-        <ImageOff className="mr-1 inline size-3.5 align-text-bottom" aria-hidden="true" />
+        <ImageOff className="me-1 inline size-3.5 align-text-bottom" aria-hidden="true" />
         {alt}
         {alt && raw ? " " : null}
         {raw ? <span className="break-all font-mono text-xs">{raw}</span> : null}
@@ -594,7 +594,7 @@ function OfficeDocumentBody({ doc }: { doc: OfficeDocument }) {
             if (block.type === "list_item") {
               return (
                 // biome-ignore lint/suspicious/noArrayIndexKey: static block order in parsed document.
-                <div key={idx} className="flex gap-2 pl-4 leading-relaxed">
+                <div key={idx} className="flex gap-2 ps-4 leading-relaxed">
                   <span className="select-none text-muted-foreground">•</span>
                   <span className="min-w-0 flex-1 whitespace-pre-wrap">
                     <OfficeRuns runs={block.runs} />
@@ -606,7 +606,7 @@ function OfficeDocumentBody({ doc }: { doc: OfficeDocument }) {
               return (
                 // biome-ignore lint/suspicious/noArrayIndexKey: static block order in parsed document.
                 <div key={idx} className="my-3 overflow-x-auto rounded-md border">
-                  <table className="w-full border-collapse text-left text-xs">
+                  <table className="w-full border-collapse text-start text-xs">
                     <tbody>
                       {block.rows.map((row, rIdx) => (
                         <tr
@@ -618,7 +618,7 @@ function OfficeDocumentBody({ doc }: { doc: OfficeDocument }) {
                             <td
                               // biome-ignore lint/suspicious/noArrayIndexKey: static cell index in parsed table.
                               key={cIdx}
-                              className="whitespace-pre-wrap border-r px-3 py-1.5 align-top last:border-r-0"
+                              className="whitespace-pre-wrap border-e px-3 py-1.5 align-top last:border-e-0"
                             >
                               {cell}
                             </td>
@@ -763,15 +763,15 @@ export function WorkspaceSpreadsheetPreview({ path, size, type }: { path: string
           </p>
         )}
         <div className="min-h-0 flex-1 overflow-auto">
-          <table className="w-full border-collapse text-left font-mono text-xs">
+          <table className="w-full border-collapse text-start font-mono text-xs">
             <thead className="sticky top-0 z-10 bg-muted/95 backdrop-blur-xs">
               <tr className="border-b">
-                <th className="w-10 border-r px-2 py-1.5 text-right font-normal text-muted-foreground">#</th>
+                <th className="w-10 border-e px-2 py-1.5 text-end font-normal text-muted-foreground">#</th>
                 {Array.from({ length: sheet.totalColumns }, (_, colIdx) => (
                   <th
                     // biome-ignore lint/suspicious/noArrayIndexKey: column index identifies a spreadsheet column.
                     key={colIdx}
-                    className="max-w-[280px] truncate border-r px-2.5 py-1.5 font-semibold last:border-r-0"
+                    className="max-w-[280px] truncate border-e px-2.5 py-1.5 font-semibold last:border-e-0"
                     title={headers[colIdx] ?? ""}
                   >
                     {headers[colIdx] || `Col ${colIdx + 1}`}
@@ -786,14 +786,14 @@ export function WorkspaceSpreadsheetPreview({ path, size, type }: { path: string
                   key={rowIdx}
                   className="border-b transition-colors hover:bg-muted/40"
                 >
-                  <td className="select-none border-r px-2 py-1 text-right text-muted-foreground/70">{rowIdx + 1}</td>
+                  <td className="select-none border-e px-2 py-1 text-end text-muted-foreground/70">{rowIdx + 1}</td>
                   {Array.from({ length: sheet.totalColumns }, (_, colIdx) => {
                     const cell = row[colIdx] ?? "";
                     return (
                       <td
                         // biome-ignore lint/suspicious/noArrayIndexKey: column index identifies a spreadsheet cell.
                         key={colIdx}
-                        className="max-w-[320px] truncate border-r px-2.5 py-1 last:border-r-0"
+                        className="max-w-[320px] truncate border-e px-2.5 py-1 last:border-e-0"
                         title={cell}
                       >
                         {cell}

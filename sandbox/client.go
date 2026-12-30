@@ -23,19 +23,10 @@ type Client struct {
 
 // NewClient constructs a runner client. Ambient HTTP_PROXY is explicitly disabled
 // (Proxy: nil) so panel->runner calls on runner-net are never proxied.
-//
-// DisableKeepAlives is deliberate, not a missed optimization: an exec response
-// can legitimately run past the read cap below (#1191). If that ever happens,
-// the unread tail of resp.Body is not guaranteed to be fully drained before
-// resp.Body.Close() returns the connection to the idle pool, and the next
-// request reusing that same connection then reads the stale tail as its own
-// status line and headers - observed as worker output ("'sqlite_version'")
-// corrupting a later request's HTTP framing, and as net/http transport fatals
-// (concurrent map writes in readMIMEHeader, nil persistConn, etc.) from two
-// requests' state becoming entangled on one physical connection. Concurrent
-// exec calls to the same runner made this routine rather than theoretical.
-// Panel<->runner is a local docker-network hop (see docs/SANDBOX.md), so a
-// fresh TCP connection per call costs nothing worth trading for that risk.
+// Keep-alives are off: every call gets a fresh connection, so no response
+// state can carry into a later exec call. Exec calls run for seconds to
+// minutes, so the extra dial on the local runner network is negligible
+// (issue 1191 saw worker output inside a later response status line).
 func NewClient(baseURL, token string) *Client {
 	tr := &http.Transport{
 		Proxy:                 nil,
@@ -83,7 +74,7 @@ func (c *Client) doJSON(ctx context.Context, method, path string, reqBody, out a
 		if attempt > 0 {
 			select {
 			case <-ctx.Done():
-				return lastErr
+				return fmt.Errorf("%w: %w", ErrRunnerCanceled, ctx.Err())
 			case <-time.After(time.Duration(attempt) * runnerRetryBase):
 			}
 		}
@@ -138,27 +129,21 @@ func (c *Client) doOnce(ctx context.Context, method, path string, raw []byte, ou
 	resp, err := c.http.Do(req)
 	if err != nil {
 		if ctx.Err() != nil {
-			return fmt.Errorf("runner request canceled: %w", ctx.Err())
+			return fmt.Errorf("%w: %w", ErrRunnerCanceled, ctx.Err())
 		}
 		return fmt.Errorf("%w: %w", ErrRunnerUnavailable, err)
 	}
 	defer resp.Body.Close()
 
 	// Cap error/JSON reads to 16 MiB. ExecResponse carries <= 2 MiB of raw
-	// stdout+stderr (MaxOutputBytes, one stream each), but encoding/json
-	// escapes a control or invalid-UTF-8 byte as \u00XX (6 bytes): output
-	// that is mostly such bytes - routine for a security-testing workload,
-	// not a corner case - can encode several times larger than its raw size.
-	// respLimit is one byte over the cap: reading exactly respLimit bytes
-	// means the real body did not fit, so it is rejected below instead of
-	// being silently truncated and either fed to json.Unmarshal as if
-	// complete or (with keep-alives on) left undrained for the next request
-	// on a reused connection to misread as its own response (#1191).
+	// stdout+stderr, but JSON escapes a control or invalid-UTF-8 byte as six
+	// bytes. Reading respLimit bytes means the body did not fit, so it is
+	// rejected rather than silently truncated (#1191).
 	const respLimit = 16<<20 + 1
 	respRaw, err := io.ReadAll(io.LimitReader(resp.Body, respLimit))
 	if err != nil {
 		if ctx.Err() != nil {
-			return fmt.Errorf("runner response canceled: %w", ctx.Err())
+			return fmt.Errorf("%w: %w", ErrRunnerCanceled, ctx.Err())
 		}
 		return fmt.Errorf("%w: read response: %v", ErrRunnerUnavailable, err)
 	}
@@ -176,6 +161,8 @@ func (c *Client) doOnce(ctx context.Context, method, path string, raw []byte, ou
 			return fmt.Errorf("%w: %s", ErrNotFound, msg)
 		case http.StatusConflict:
 			return fmt.Errorf("%w: %s", ErrDockerUnavailable, msg)
+		case http.StatusGone:
+			return fmt.Errorf("%w: %s", ErrWorkerReplaced, msg)
 		default:
 			return fmt.Errorf("%w: %w", ErrRunnerUnavailable, &runnerStatusError{code: resp.StatusCode, msg: msg})
 		}
@@ -192,6 +179,10 @@ func (c *Client) doOnce(ctx context.Context, method, path string, raw []byte, ou
 func (c *Client) Health(ctx context.Context) (HealthResponse, error) {
 	var out HealthResponse
 	err := c.doJSON(ctx, http.MethodGet, "/v1/health", nil, &out)
+	// Older runners may return a full health report on 409. Keep it out of user-facing errors.
+	if errors.Is(err, ErrDockerUnavailable) {
+		return out, ErrDockerUnavailable
+	}
 	return out, err
 }
 
@@ -200,9 +191,30 @@ func (c *Client) Exec(ctx context.Context, taskID string, req ExecRequest) (Exec
 	if err := ValidateTaskID(taskID); err != nil {
 		return ExecResponse{}, err
 	}
+	profile, err := NormalizeWorkerMemoryProfile(string(req.WorkerMemoryProfile))
+	if err != nil {
+		return ExecResponse{}, err
+	}
+	req.WorkerMemoryProfile = WireWorkerMemoryProfile(profile)
 	var out ExecResponse
-	err := c.doJSON(ctx, http.MethodPost, "/v1/tasks/"+url.PathEscape(taskID)+"/exec", req, &out)
+	endpoint := "/exec"
+	if req.WorkerMemoryProfile == WorkerMemoryProfileHeavy {
+		endpoint = "/exec-heavy"
+	}
+	err = c.doJSON(ctx, http.MethodPost, "/v1/tasks/"+url.PathEscape(taskID)+endpoint, req, &out)
 	return out, err
+}
+
+// CancelExec calls POST /v1/tasks/{id}/exec/{exec_id}/cancel.
+func (c *Client) CancelExec(ctx context.Context, taskID, execID string) error {
+	if err := ValidateTaskID(taskID); err != nil {
+		return err
+	}
+	if err := ValidateExecID(execID); err != nil {
+		return err
+	}
+	var out CancelExecResponse
+	return c.doJSON(ctx, http.MethodPost, "/v1/tasks/"+url.PathEscape(taskID)+"/exec/"+url.PathEscape(execID)+"/cancel", nil, &out)
 }
 
 // Kill calls POST /v1/tasks/{id}/kill.
@@ -222,5 +234,30 @@ func (c *Client) Delete(ctx context.Context, taskID string) (DeleteResponse, err
 	}
 	var out DeleteResponse
 	err := c.doJSON(ctx, http.MethodDelete, "/v1/tasks/"+url.PathEscape(taskID), nil, &out)
+	return out, err
+}
+
+// DeleteIfCurrent removes only the sandbox observed in the runner inventory.
+func (c *Client) DeleteIfCurrent(ctx context.Context, taskID, generation string) (DeleteResponse, error) {
+	if err := ValidateTaskID(taskID); err != nil {
+		return DeleteResponse{}, err
+	}
+	if generation == "" {
+		return DeleteResponse{}, ErrBadRequest
+	}
+	var out DeleteResponse
+	err := c.doJSON(ctx, http.MethodDelete, "/v1/tasks/"+url.PathEscape(taskID)+"/idle?generation="+url.QueryEscape(generation), nil, &out)
+	return out, err
+}
+
+// EnsureEgressDial calls POST /v1/tasks/{id}/egress-dial to ensure the task's
+// egress proxy is running with the latest scope, deny rules, and capture state,
+// returning its panel-dial listener address and per-task authentication token.
+func (c *Client) EnsureEgressDial(ctx context.Context, taskID string, req EgressDialRequest) (EgressDialResponse, error) {
+	if err := ValidateTaskID(taskID); err != nil {
+		return EgressDialResponse{}, err
+	}
+	var out EgressDialResponse
+	err := c.doJSON(ctx, http.MethodPost, "/v1/tasks/"+url.PathEscape(taskID)+"/egress-dial", req, &out)
 	return out, err
 }

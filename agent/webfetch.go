@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"net"
-	"net/netip"
 	"net/url"
 	"strings"
 
@@ -20,12 +19,13 @@ import (
 // (intercept.RedirectCheck), and every connection through the pinned dialer
 // (intercept.PinnedDialer), on the client that uses proxy and on the direct
 // retry client alike. ctx is the context of the run: when it carries a target
-// scope the dialer never connects without one, and when that scope's gate is
-// on the direct retry is turned off for the run, since it would leave without
-// the proxy. The tool is added after the session's own tools, where agentcore
-// adds it, so the tool list keeps its order. caCert is the recording proxy's
-// CA, trusted to verify the HTTPS it re-signs. Each call goes through the shared
-// egress governor (see governedFetch). tools is not modified.
+// scope the dialer never connects without one, and whenever an explicit proxy
+// is configured, the target gate is on, or ARTEX_SANDBOX=required is active,
+// direct retry is turned off so requests fail closed instead of bypassing the
+// proxy on proxy errors. The tool is added after the session's own tools, where
+// agentcore adds it, so the tool list keeps its order. caCert is the recording
+// proxy's CA, trusted to verify the HTTPS it re-signs. Each call goes through
+// the shared egress governor (see governedFetch). tools is not modified.
 // In ARTEX_SANDBOX=required mode each redirect hop is first checked against the
 // task's egress policy (sandboxRedirectCheck): through a proxy the sandbox
 // dialer only sees the proxy. When that proxy is the recording proxy
@@ -46,7 +46,7 @@ func withWebFetch(ctx context.Context, tools []actool.CoreTool, proxy, caCert st
 		}
 	}
 	dialer := intercept.PinnedDialer("WebFetch", scoped)
-	disableDirect := gated
+	disableDirect := strings.TrimSpace(proxy) != "" || gated
 	checkRedirect := intercept.RedirectCheck("WebFetch")
 	var policyFn func(context.Context) *sandbox.EgressPolicy
 	if SandboxRequired() {
@@ -56,15 +56,27 @@ func withWebFetch(ctx context.Context, tools []actool.CoreTool, proxy, caCert st
 			}
 			return SandboxEgressPolicy(ctx)
 		}
-		dialer = sandboxScopeDialContextDynamic("WebFetch", policyFn, dialer, RecordingProxyExemptAddr(proxy, caCert), SandboxProxyHop(proxy))
+		baseDialer := sandboxScopeDialContextDynamicScoped("WebFetch", policyFn, SandboxProxyHop(proxy), scoped, dialer)
+		dialer = func(callCtx context.Context, network, addr string) (net.Conn, error) {
+			return baseDialer(inheritSandboxRunInfo(callCtx, ctx), network, addr)
+		}
 		checkRedirect = sandboxRedirectCheckDynamic(policyFn, checkRedirect)
 		disableDirect = true
+	} else if caCert != "" {
+		if taskID := recordingProxyTaskID(ctx, nil); taskID != "" {
+			proxy = RecordingProxyTaskURLFor(proxy, taskID, false)
+			if strings.TrimSpace(proxy) != "" {
+				disableDirect = true
+			}
+		}
 	}
+	dialer = trackWebFetchDialRefusal(dialer)
+	checkRedirect = trackWebFetchRedirectRefusal(checkRedirect)
 	webFetch := actool.NewWebFetch(actool.WebFetchConfig{Proxy: proxy, CACert: caCert, CheckRedirect: checkRedirect,
 		DialContext: dialer, DisableDirectRetry: disableDirect})
 	var wrapped actool.CoreTool = governedFetch{webFetch}
 	if SandboxRequired() {
-		wrapped = &sandboxScopeWebFetchTool{CoreTool: wrapped, policyFn: policyFn}
+		wrapped = &sandboxScopeWebFetchTool{CoreTool: wrapped, policyFn: policyFn, outerCtx: ctx}
 	}
 	return append(tools[:len(tools):len(tools)], wrapped)
 }
@@ -72,33 +84,6 @@ func withWebFetch(ctx context.Context, tools []actool.CoreTool, proxy, caCert st
 // egressGovernor resolves the governor of a WebFetch call, once per call so a
 // changed noise profile applies to the next call; a test may pin it.
 var egressGovernor = egress.Current
-
-// RecordingProxyExemptAddr returns the host:port of the built-in recording
-// proxy to exempt from the sandbox scope dialer, or "" when proxy is not the
-// recorder. The recorder is identified by its CA: only the recording MITM
-// hands agents a CA to trust and listens on loopback, while a user-configured
-// or global proxy carries no CA and stays scope-checked as a target would.
-// Exempting the recorder's own endpoint lets a sandboxed WebFetch reach the
-// proxy that records it; the request's URL and every redirect hop remain
-// checked against the task policy before the proxy is asked.
-func RecordingProxyExemptAddr(proxy, caCert string) string {
-	if proxy == "" || caCert == "" {
-		return ""
-	}
-	u, err := url.Parse(proxy)
-	if err != nil || u.Host == "" || u.User != nil {
-		return ""
-	}
-	ip, err := netip.ParseAddr(u.Hostname())
-	if err != nil || !ip.Unmap().IsLoopback() {
-		return ""
-	}
-	port := u.Port()
-	if port == "" {
-		port = "80"
-	}
-	return net.JoinHostPort(u.Hostname(), port)
-}
 
 // governedFetch runs each WebFetch call as one send under the egress governor
 // (off by default; then the call runs unchanged). Under a noise profile it

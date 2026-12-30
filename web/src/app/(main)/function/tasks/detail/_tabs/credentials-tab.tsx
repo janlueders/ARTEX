@@ -2,7 +2,6 @@
 
 import * as React from "react";
 
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { PlusIcon, TrashIcon } from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
@@ -13,8 +12,7 @@ import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
 import { t } from "@/i18n";
 import { api } from "@/lib/api";
-import { POLL, refreshQueries } from "@/lib/query/client";
-import { queryKeys } from "@/lib/query/keys";
+import { setVisibleInterval } from "@/lib/polling";
 
 import { credentialsTabReducer, initialCredentialsTabState } from "../_state/credentials-tab.reducer";
 
@@ -23,53 +21,46 @@ import { credentialsTabReducer, initialCredentialsTabState } from "../_state/cre
 // Passwords are masked server-side and never sent to the browser.
 export function CredentialsTab({ taskId }: { taskId: string }) {
   const [state, dispatch] = React.useReducer(credentialsTabReducer, initialCredentialsTabState);
-  const { error, form } = state;
+  const { items, error, form } = state;
+  const adding = state.requests.add.pending;
   const { domain, username, password, note } = form;
-  const queryClient = useQueryClient();
 
-  // Agent runs can record credentials mid-task; a light poll keeps the tab current.
-  const credentials = useQuery({
-    queryKey: queryKeys.taskCredentials(taskId),
-    queryFn: () => api.taskCredentials(taskId),
-    refetchInterval: 15000,
-    ...POLL,
-  });
-  const items = credentials.data ?? null;
-  React.useEffect(() => {
-    if (credentials.dataUpdatedAt) dispatch({ type: "errorCleared" });
-  }, [credentials.dataUpdatedAt]);
-  React.useEffect(() => {
-    if (credentials.error && credentials.errorUpdatedAt) {
-      dispatch({ type: "failed", error: credentials.error.message });
-    }
-  }, [credentials.error, credentials.errorUpdatedAt]);
-  const reload = () => void refreshQueries(queryClient, { queryKey: queryKeys.taskCredentials(taskId) });
+  const load = React.useCallback(() => {
+    api
+      .taskCredentials(taskId)
+      .then((r) => dispatch({ type: "listLoaded", items: r }))
+      .catch((e) => dispatch({ type: "failed", error: (e as Error).message }));
+  }, [taskId]);
 
-  const addCredential = useMutation({
-    mutationFn: (task: string) =>
-      api.addTaskCredential(task, {
+  React.useEffect(() => {
+    load();
+    // Agent runs can record credentials mid-task; a light poll keeps the tab current.
+    return setVisibleInterval(load, 15000);
+  }, [load]);
+
+  async function add() {
+    if (!domain.trim() || !username.trim()) return;
+    dispatch({ type: "request/started", key: "add" });
+    try {
+      await api.addTaskCredential(taskId, {
         domain: domain.trim(),
         username: username.trim(),
         password, // empty = "agent generates and records it"
         note: note.trim(),
-      }),
-    onSuccess: (_, task) => {
+      });
       dispatch({ type: "credentialAdded" });
-      void refreshQueries(queryClient, { queryKey: queryKeys.taskCredentials(task) });
-    },
-    onError: (e) => dispatch({ type: "failed", error: e.message }),
-  });
-  const adding = addCredential.isPending;
-
-  function add() {
-    if (!domain.trim() || !username.trim()) return;
-    addCredential.mutate(taskId);
+      load();
+    } catch (e) {
+      dispatch({ type: "failed", error: (e as Error).message });
+    } finally {
+      dispatch({ type: "request/finished", key: "add" });
+    }
   }
 
   async function remove(id: number) {
     try {
       await api.deleteTaskCredential(taskId, id);
-      reload();
+      load();
     } catch (e) {
       dispatch({ type: "failed", error: (e as Error).message });
     }
@@ -109,9 +100,9 @@ export function CredentialsTab({ taskId }: { taskId: string }) {
                 <Badge variant={c.source === "agent" ? "secondary" : "outline"}>
                   {c.source === "agent" ? t("agent-recorded") : t("declared")}
                 </Badge>
-                <div className="ml-auto flex items-center gap-1">
+                <div className="ms-auto flex items-center gap-1">
                   <code className="max-w-40 truncate rounded bg-muted px-2 py-0.5 text-sm">
-                    {c.password === "" ? t("— agent generates —") : t("stored, hidden")}
+                    {c.password === "" && !c.secrets?.length ? t("— agent generates —") : t("stored, hidden")}
                   </code>
                   <Button
                     size="icon"
@@ -141,7 +132,8 @@ export function CredentialsTab({ taskId }: { taskId: string }) {
           />
           <Input
             placeholder={t("password (empty = agent generates)")}
-            type="text"
+            type="password"
+            autoComplete="new-password"
             value={password}
             onChange={(e) => dispatch({ type: "formFieldChanged", patch: { password: e.target.value } })}
           />
@@ -155,6 +147,11 @@ export function CredentialsTab({ taskId }: { taskId: string }) {
             onChange={(e) => dispatch({ type: "formFieldChanged", patch: { note: e.target.value } })}
           />
         </div>
+        <p className="text-muted-foreground text-sm">
+          {t(
+            "Test accounts reused by the agent for authenticated testing. Leave the password empty to have the agent register that account itself and record the password it chose. Use dedicated test accounts only — anything declared here is sent to the configured LLM provider during the task.",
+          )}
+        </p>
       </CardContent>
     </Card>
   );

@@ -34,6 +34,7 @@ const (
 	KindSlack    = "slack"    // Slack Incoming Webhook
 	KindTeams    = "teams"    // Microsoft Teams Workflows webhook
 	KindNtfy     = "ntfy"     // ntfy.sh or self-hosted ntfy (push to phone)
+	KindLine     = "line"     // LINE Messaging API (push)
 )
 
 // Event kinds, corresponding to notification_events.kind.
@@ -41,9 +42,6 @@ const (
 	EventFindingCreated       = "finding_created"
 	EventFindingStatusChanged = "finding_status_changed"
 )
-
-// InitKind is the fallback value for an empty kind in config.
-const InitKind = KindDingTalk
 
 // severityRank maps vulnerability severity to comparable ordinals. Unknown
 // severities return 0, so any min_severity setting keeps unknown severities

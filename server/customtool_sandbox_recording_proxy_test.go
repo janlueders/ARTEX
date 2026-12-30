@@ -24,7 +24,7 @@ func TestSandboxHTTPTransportOpensRecordingProxyHop(t *testing.T) {
 	// The canary answers itself and opens no upstream connection: its pin
 	// only counts the connections the transport pinned.
 	var pinned atomic.Int32
-	agent.SetSandboxRecordingProxy(proxy.URL, func(context.Context, net.Addr, func(context.Context, string, string, func(context.Context, string, string) (net.Conn, error)) (net.Conn, error)) (func(), error) {
+	agent.SetSandboxRecordingProxy(proxy.URL, func(context.Context, net.Addr, string, func(context.Context, string, string, func(context.Context, string, string) (net.Conn, error)) (net.Conn, error)) (func(), error) {
 		pinned.Add(1)
 		return func() {}, nil
 	})
@@ -38,7 +38,7 @@ func TestSandboxHTTPTransportOpensRecordingProxyHop(t *testing.T) {
 	policyFn := func(context.Context) *sandbox.EgressPolicy { return pol }
 	pu, _ := url.Parse(proxy.URL)
 	newTransport := func(hop string) *http.Transport {
-		return sandboxHTTPTransportVia(&http.Transport{Proxy: http.ProxyURL(pu)}, policyFn, "", hop, nil)
+		return sandboxHTTPTransportVia(&http.Transport{Proxy: http.ProxyURL(pu)}, policyFn, hop, nil)
 	}
 	get := func(tr *http.Transport, target string) (*http.Response, error) {
 		req, _ := http.NewRequest(http.MethodGet, target, nil)
@@ -63,7 +63,7 @@ func TestSandboxHTTPTransportOpensRecordingProxyHop(t *testing.T) {
 	}
 	other, otherHits := canaryServer(t, "127.0.0.1", nil)
 	ou, _ := url.Parse(other.URL)
-	tr := sandboxHTTPTransportVia(&http.Transport{Proxy: http.ProxyURL(ou)}, policyFn, "", hop, nil)
+	tr := sandboxHTTPTransportVia(&http.Transport{Proxy: http.ProxyURL(ou)}, policyFn, hop, nil)
 	if _, err := get(tr, "http://allowed.example/"); err == nil || !strings.Contains(err.Error(), "not in task scope CIDRs") {
 		t.Fatalf("another loopback proxy: err = %v, want a refusal", err)
 	}
@@ -75,6 +75,7 @@ func TestSandboxHTTPTransportOpensRecordingProxyHop(t *testing.T) {
 // The redirect check of an http tool call still refuses a hop to the metadata
 // address or loopback when the call goes through the recording proxy.
 func TestSandboxHTTPToolRecordingProxyRedirectStillChecked(t *testing.T) {
+	t.Parallel()
 	pol, err := sandbox.NewEgressPolicy("custom-http-recording", []string{"allowed.example"}, nil, nil)
 	if err != nil {
 		t.Fatal(err)

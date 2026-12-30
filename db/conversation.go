@@ -1,7 +1,9 @@
 package db
 
 import (
+	"context"
 	"database/sql"
+	"errors"
 	"time"
 )
 
@@ -61,6 +63,10 @@ type Conversation struct {
 	// TargetGate is the per-conversation opt-in of the approval gate for asset
 	// targets (a chat has no task). false (default) = no gate.
 	TargetGate bool `json:"target_gate"`
+	// Turbo is the per-conversation Turbo mode (on by default): while on,
+	// approval requests of the conversation are accepted automatically and
+	// recorded as decided by turbo. Block rules and human-only asks still apply.
+	Turbo bool `json:"turbo"`
 }
 
 // ConversationPatch updates only the fields whose pointers are non-nil.
@@ -68,14 +74,15 @@ type ConversationPatch struct {
 	Title      *string
 	Pinned     *bool
 	TargetGate *bool
+	Turbo      *bool
 }
 
-const convCols = `id, agent_key, title, llm_profile_id, pinned_at, created_at, updated_at, target_gate`
+const convCols = `id, agent_key, title, llm_profile_id, pinned_at, created_at, updated_at, target_gate, turbo`
 
 func scanConv(row interface{ Scan(...any) error }) (Conversation, error) {
 	var c Conversation
 	var pinnedAt sql.NullTime
-	err := row.Scan(&c.ID, &c.AgentKey, &c.Title, &c.LLMProfileID, &pinnedAt, &c.CreatedAt, &c.UpdatedAt, &c.TargetGate)
+	err := row.Scan(&c.ID, &c.AgentKey, &c.Title, &c.LLMProfileID, &pinnedAt, &c.CreatedAt, &c.UpdatedAt, &c.TargetGate, &c.Turbo)
 	if pinnedAt.Valid {
 		c.Pinned = true
 		c.PinnedAt = &pinnedAt.Time
@@ -90,8 +97,14 @@ func (d *DB) CreateConversation(agentKey, title string, llmProfileID *int64) (*C
 }
 
 // CreateConversationGated is CreateConversation with the target-gate opt-in set
-// at creation.
+// at creation (Turbo defaults to true).
 func (d *DB) CreateConversationGated(agentKey, title string, llmProfileID *int64, targetGate bool) (*Conversation, error) {
+	return d.CreateConversationWithOptions(agentKey, title, llmProfileID, targetGate, true)
+}
+
+// CreateConversationWithOptions opens a new chat thread with explicit
+// target_gate and turbo settings.
+func (d *DB) CreateConversationWithOptions(agentKey, title string, llmProfileID *int64, targetGate, turbo bool) (*Conversation, error) {
 	tx, err := d.Begin()
 	if err != nil {
 		return nil, err
@@ -102,8 +115,8 @@ func (d *DB) CreateConversationGated(agentKey, title string, llmProfileID *int64
 	// by this transaction before it takes a profile lock, matching DeleteProfile's
 	// child-row -> profile-row protocol.
 	c, err := scanConv(tx.QueryRow(`
-INSERT INTO conversations(agent_key, title, llm_profile_id, target_gate) VALUES ($1, $2, NULL, $3)
-RETURNING `+convCols, agentKey, title, targetGate))
+INSERT INTO conversations(agent_key, title, llm_profile_id, target_gate, turbo) VALUES ($1, $2, NULL, $3, $4)
+RETURNING `+convCols, agentKey, title, targetGate, turbo))
 	if err != nil {
 		return nil, err
 	}
@@ -169,7 +182,15 @@ ORDER BY (pinned_at IS NOT NULL) DESC, pinned_at DESC NULLS LAST, updated_at DES
 
 // GetConversation returns one thread (nil, nil if absent).
 func (d *DB) GetConversation(id int64) (*Conversation, error) {
-	c, err := scanConv(d.QueryRow(`SELECT `+convCols+` FROM conversations WHERE id=$1`, id))
+	return d.GetConversationContext(context.Background(), id)
+}
+
+// GetConversationContext is GetConversation honoring ctx cancellation and deadlines.
+func (d *DB) GetConversationContext(ctx context.Context, id int64) (*Conversation, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	c, err := scanConv(d.QueryRowContext(ctx, `SELECT `+convCols+` FROM conversations WHERE id=$1`, id))
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
@@ -179,7 +200,20 @@ func (d *DB) GetConversation(id int64) (*Conversation, error) {
 	return &c, nil
 }
 
-// UpdateConversation applies a partial title/pin/target-gate mutation and returns the updated
+// ConversationTurbo returns the live Turbo flag for conversation id (false if
+// absent or unreadable).
+func (d *DB) ConversationTurbo(id int64) bool {
+	if d == nil || id <= 0 {
+		return false
+	}
+	var turbo bool
+	if err := d.QueryRow(`SELECT turbo FROM conversations WHERE id=$1`, id).Scan(&turbo); err != nil {
+		return false
+	}
+	return turbo
+}
+
+// UpdateConversation applies a partial title/pin/target-gate/turbo mutation and returns the updated
 // row. Pinning an already-pinned conversation preserves its original pin order.
 func (d *DB) UpdateConversation(id int64, patch ConversationPatch) (*Conversation, error) {
 	c, err := scanConv(d.QueryRow(`UPDATE conversations SET
@@ -189,9 +223,10 @@ func (d *DB) UpdateConversation(id int64, patch ConversationPatch) (*Conversatio
 		WHEN $4::boolean THEN COALESCE(pinned_at, now())
 		ELSE NULL
 	END,
-	target_gate = CASE WHEN $5::boolean THEN $6 ELSE target_gate END
+	target_gate = CASE WHEN $5::boolean THEN $6 ELSE target_gate END,
+	turbo = CASE WHEN $7::boolean THEN $8 ELSE turbo END
 WHERE id=$1
-RETURNING `+convCols, id, patch.Title != nil, patch.Title, patch.Pinned, patch.TargetGate != nil, patch.TargetGate))
+RETURNING `+convCols, id, patch.Title != nil, patch.Title, patch.Pinned, patch.TargetGate != nil, patch.TargetGate, patch.Turbo != nil, patch.Turbo))
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
@@ -199,6 +234,11 @@ RETURNING `+convCols, id, patch.Title != nil, patch.Title, patch.Pinned, patch.T
 		return nil, err
 	}
 	return &c, nil
+}
+
+// UpdateConversationTurbo flips a conversation's Turbo flag and returns the updated row.
+func (d *DB) UpdateConversationTurbo(id int64, turbo bool) (*Conversation, error) {
+	return d.UpdateConversation(id, ConversationPatch{Turbo: &turbo})
 }
 
 // RenameConversation sets a thread's title. Kept for automatic first-message
@@ -216,13 +256,18 @@ func (d *DB) TouchConversation(id int64) error {
 
 // DeleteConversation removes a thread; its activities cascade via FK. Its
 // target pins are not rows of the thread: they are revoked in the same
-// transaction and stay as history.
+// transaction and stay as history. Locks conversations before target_pins to
+// match ResolveTargetRequestTurbo's lock order and prevent deadlocks.
 func (d *DB) DeleteConversation(id int64) error {
 	tx, err := d.Begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
+	var lockedID int64
+	if err := tx.QueryRow(`SELECT id FROM conversations WHERE id=$1 FOR UPDATE`, id).Scan(&lockedID); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
 	if err := revokeConversationPins(tx, []int64{id}); err != nil {
 		return err
 	}
@@ -271,8 +316,17 @@ func (d *DB) DeleteConversations(ids []int64) ([]int64, error) {
 // execution step) and returns its id. Mirrors ExplorationStore.AppendActivity but
 // keyed by conversation_id. Reuses the Activity struct (NodeID is ignored here).
 func (d *DB) AppendConvActivity(convID int64, a Activity) (int64, error) {
+	return d.AppendConvActivityContext(context.Background(), convID, a)
+}
+
+// AppendConvActivityContext is AppendConvActivity honoring ctx cancellation and
+// deadlines.
+func (d *DB) AppendConvActivityContext(ctx context.Context, convID int64, a Activity) (int64, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	var id int64
-	err := d.QueryRow(`
+	err := d.QueryRowContext(ctx, `
 INSERT INTO conversation_activities(conversation_id, worker, kind, tool, tool_use_id, is_error, summary, detail, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens)
 VALUES ($1,NULLIF($2,''),NULLIF($3,''),NULLIF($4,''),NULLIF($5,''),$6,NULLIF($7,''),NULLIF($8,''),$9,$10,$11,$12)
 RETURNING id`, convID, utf8Clean(a.Worker), utf8Clean(a.Kind), utf8Clean(a.Tool), utf8Clean(a.ToolUseID), a.IsError,

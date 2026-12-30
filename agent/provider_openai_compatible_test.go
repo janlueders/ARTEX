@@ -14,6 +14,7 @@ import (
 // The preset only pre-fills the form, so if this normalization regressed the
 // preset would start producing dead profiles.
 func TestConfigFromOpenAICompatibleBaseURL(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name string
 		in   string
@@ -58,6 +59,7 @@ func TestConfigFromOpenAICompatibleBaseURL(t *testing.T) {
 // self-hosted profile from reaching the public endpoint; see the follow-up filed
 // against this behaviour.
 func TestConfigFromOpenAIEmptyBaseURLKeepsPublicDefault(t *testing.T) {
+	t.Parallel()
 	c := ConfigFrom("openai", "custom-model-name", "", "sk-x", "")
 	if c.Format != llm.FormatOpenAI {
 		t.Fatalf("format=%v, want FormatOpenAI", c.Format)
@@ -74,7 +76,7 @@ func TestConfigFromOpenAIEmptyBaseURLKeepsPublicDefault(t *testing.T) {
 // format defaults to a model OpenAI still serves. OpenAI's /v1/models dates
 // gpt-4o for shutdown on 2027-01-14; its listed replacement is gpt-6-luna.
 // An explicitly chosen model is kept as is.
-func TestOpenAIDefaultModel(t *testing.T) {
+func TestOpenAIDefaultModelFromConfigAndEnv(t *testing.T) {
 	const want = "gpt-6-luna"
 	if c := ConfigFrom("openai", "", "", "sk-x", ""); c.Model != want {
 		t.Fatalf("ConfigFrom default model=%q, want %q", c.Model, want)

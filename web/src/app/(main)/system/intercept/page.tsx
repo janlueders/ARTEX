@@ -2,10 +2,11 @@
 
 import * as React from "react";
 
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { isCancelledError, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { BotIcon, ListFilterIcon, PencilIcon, PlusIcon, ShieldAlertIcon, Trash2Icon } from "lucide-react";
 import { toast } from "sonner";
 
+import { ReadErrorNotice } from "@/components/read-error-notice";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
@@ -23,8 +24,9 @@ import { useQueryState } from "@/hooks/use-query-state";
 import { intlLocale, t } from "@/i18n";
 import { api } from "@/lib/api";
 import { formatTokens } from "@/lib/format";
-import { isFreshRead, refreshQueries, writeQueryData } from "@/lib/query/client";
+import { refreshQueries, writeQueryData } from "@/lib/query/client";
 import { queryKeys } from "@/lib/query/keys";
+import { useFreshRead, useReadState } from "@/lib/query/use-fresh-read";
 import type { InterceptAction, InterceptRule, JudgeConfig, JudgeDayUsage, Tool } from "@/lib/types";
 
 import { initialInterceptPageState, interceptPageReducer, type RuleForm } from "./_state/intercept-page.reducer";
@@ -55,24 +57,37 @@ function JudgeStat({ label, value }: { label: string; value: string }) {
 function JudgeSparkbars({ daily }: { daily: JudgeDayUsage[] }) {
   const max = Math.max(1, ...daily.map((d) => d.input_tokens + d.output_tokens));
   return (
-    <div className="flex h-16 items-end gap-0.5">
-      {daily.map((d) => {
-        const total = d.input_tokens + d.output_tokens;
-        const h = Math.max(2, Math.round((total / max) * 100));
-        return (
-          <div
-            key={d.date}
-            title={t("{date} · {calls} calls · {tokens} tokens", {
+    <>
+      <div className="flex h-16 items-end gap-0.5" aria-hidden="true">
+        {daily.map((d) => {
+          const total = d.input_tokens + d.output_tokens;
+          const h = Math.max(2, Math.round((total / max) * 100));
+          return (
+            <div
+              key={d.date}
+              title={t("{date} · {calls} calls · {tokens} tokens", {
+                date: d.date,
+                calls: d.calls,
+                tokens: formatTokens(total),
+              })}
+              className="min-w-[2px] flex-1 rounded-sm bg-violet-500/60 hover:bg-violet-500"
+              style={{ height: `${h}%` }}
+            />
+          );
+        })}
+      </div>
+      <ul className="sr-only">
+        {daily.map((d) => (
+          <li key={d.date}>
+            {t("{date} · {calls} calls · {tokens} tokens", {
               date: d.date,
               calls: d.calls,
-              tokens: formatTokens(total),
+              tokens: formatTokens(d.input_tokens + d.output_tokens),
             })}
-            className="min-w-[2px] flex-1 rounded-sm bg-violet-500/60 hover:bg-violet-500"
-            style={{ height: `${h}%` }}
-          />
-        );
-      })}
-    </div>
+          </li>
+        ))}
+      </ul>
+    </>
   );
 }
 
@@ -87,6 +102,8 @@ function sdkTool(key: string, description: string): Tool {
 
 const SDK_EXEC: Tool[] = [
   sdkTool("Bash", t("Execute commands in a shell")),
+  // py_exec is in the DB, but it is listed next to Bash, which gates it too (see gatedWithBash).
+  sdkTool("py_exec", t("Run Python code in a persistent session (always included with Bash)")),
   sdkTool("WebFetch", t("Make HTTP/HTTPS requests (with proxy support)")),
   sdkTool("web_search", t("Web search")),
   sdkTool("shell_open", t("Open a persistent PTY interactive session")),
@@ -101,6 +118,11 @@ const SDK_WRITE: Tool[] = [
   sdkTool("Edit", t("Edit files (exact replacement)")),
   sdkTool("MultiEdit", t("Edit files in batch")),
 ];
+
+// The server adds py_exec to every saved scope that holds Bash.
+function gatedWithBash(key: string, enabledTools: ReadonlySet<string>): boolean {
+  return key === "py_exec" && enabledTools.has("Bash");
+}
 
 const SDK_KEYS = new Set([...SDK_EXEC, ...SDK_WRITE].map((tool) => tool.key));
 
@@ -143,10 +165,12 @@ function ActionBadge({ action }: { action: InterceptAction }) {
   );
 }
 
-function Field({ label, children }: { label: string; children: React.ReactNode }) {
+function Field({ label, htmlFor, children }: { label: string; htmlFor: string; children: React.ReactNode }) {
   return (
     <div className="space-y-1.5">
-      <Label className="text-xs font-medium text-muted-foreground uppercase tracking-wide">{label}</Label>
+      <Label htmlFor={htmlFor} className="text-xs font-medium text-muted-foreground uppercase tracking-wide">
+        {label}
+      </Label>
       {children}
     </div>
   );
@@ -164,23 +188,22 @@ function JudgeCard() {
   const configQuery = useQuery({ queryKey: queryKeys.interceptGetJudgeConfig(), queryFn: api.interceptGetJudgeConfig });
   const profilesQuery = useQuery({ queryKey: queryKeys.llmProfiles(), queryFn: api.llmProfiles });
   const profiles = profilesQuery.data ?? [];
+  const profilesSeen = useReadState(queryKeys.llmProfiles()).seen;
   const [seeded, setSeeded] = React.useState(false);
-  const loading = !seeded || profilesQuery.isPending;
-  const loadError = configQuery.error ?? profilesQuery.error;
+  const reseed = React.useRef(false);
+  const loading = !seeded || !profilesSeen;
   const judgeConfig = configQuery.data;
+  const configUpdatedAt = configQuery.dataUpdatedAt;
+  const configFresh = useFreshRead(queryKeys.interceptGetJudgeConfig());
 
   React.useEffect(() => {
-    if (seeded || !judgeConfig || !configQuery.isFetchedAfterMount || !configQuery.isSuccess) return;
+    if (!judgeConfig || !configFresh || !configUpdatedAt || (seeded && !reseed.current)) return;
+    reseed.current = false;
     setSeeded(true);
     dispatch({ type: "configLoaded", cfg: judgeConfig });
-  }, [seeded, judgeConfig, configQuery.isFetchedAfterMount, configQuery.isSuccess]);
+  }, [seeded, judgeConfig, configFresh, configUpdatedAt]);
 
-  React.useEffect(() => {
-    if (loadError) toast.error(t("Failed to load model fallback config: {error}", { error: loadError.message }));
-  }, [loadError]);
-
-  // Approval usage stats: failures must not break the config page; fetched only when enabled
-  // (including when the first load reads the switch as true).
+  // Approval usage stats: failures must not break the config page; fetched only when enabled.
   const usageQuery = useQuery({
     queryKey: queryKeys.interceptJudgeUsage(30),
     queryFn: () => api.interceptJudgeUsage(30),
@@ -188,23 +211,14 @@ function JudgeCard() {
   });
   const usage = usageQuery.data ?? null;
 
-  function patch(p: Partial<JudgeConfig>) {
-    dispatch({ type: "configChanged", patch: p });
-  }
-
   const saveRequest = useMutation({
     mutationFn: () => api.interceptSetJudgeConfig(cfg),
     onSuccess: async () => {
       toast.success(t("Model fallback config saved"));
       // read back: if the prompt was cleared, the built-in template is refilled
-      await queryClient.cancelQueries({ queryKey: queryKeys.interceptGetJudgeConfig() });
+      reseed.current = true;
       await Promise.all([
-        queryClient
-          .fetchQuery({ queryKey: queryKeys.interceptGetJudgeConfig(), queryFn: api.interceptGetJudgeConfig })
-          .then(
-            (j) => dispatch({ type: "configLoaded", cfg: j }),
-            () => undefined,
-          ),
+        refreshQueries(queryClient, { queryKey: queryKeys.interceptGetJudgeConfig() }),
         refreshQueries(queryClient, { queryKey: queryKeys.llmProfiles() }),
       ]);
     },
@@ -251,7 +265,12 @@ function JudgeCard() {
         </div>
         <div className="flex shrink-0 items-center gap-2">
           <span className="text-xs text-muted-foreground">{cfg.enabled ? t("Enabled") : t("Disabled")}</span>
-          <Switch checked={cfg.enabled} disabled={loading} onCheckedChange={(v) => patch({ enabled: v })} />
+          <Switch
+            checked={cfg.enabled}
+            aria-label={t("Model fallback approval")}
+            disabled={loading}
+            onCheckedChange={(v) => dispatch({ type: "configChanged", patch: { enabled: v } })}
+          />
         </div>
       </div>
 
@@ -315,12 +334,13 @@ function JudgeCard() {
               </div>
               <Textarea
                 className="min-h-[22rem] flex-1 resize-none font-mono text-xs leading-relaxed"
+                aria-label={t("Approval prompt")}
                 value={cfg.prompt}
-                onChange={(e) => patch({ prompt: e.target.value })}
+                onChange={(e) => dispatch({ type: "configChanged", patch: { prompt: e.target.value } })}
                 placeholder={t("Leave empty to use the built-in template")}
                 spellCheck={false}
               />
-              <p className="text-right text-[11px] text-muted-foreground">
+              <p className="text-end text-[11px] text-muted-foreground">
                 {t("{count} chars", { count: cfg.prompt.length })}
               </p>
             </CardContent>
@@ -333,9 +353,12 @@ function JudgeCard() {
                 <p className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
                   {t("Judge model and policy")}
                 </p>
-                <Field label={t("Approval model")}>
-                  <Select value={String(cfg.profile_id || 0)} onValueChange={(v) => patch({ profile_id: Number(v) })}>
-                    <SelectTrigger>
+                <Field label={t("Approval model")} htmlFor="judge-approval-model">
+                  <Select
+                    value={String(cfg.profile_id || 0)}
+                    onValueChange={(v) => dispatch({ type: "configChanged", patch: { profile_id: Number(v) } })}
+                  >
+                    <SelectTrigger id="judge-approval-model">
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent>
@@ -348,9 +371,14 @@ function JudgeCard() {
                     </SelectContent>
                   </Select>
                 </Field>
-                <Field label={t("Judge mode")}>
-                  <Select value={cfg.mode ?? "closed"} onValueChange={(v) => patch({ mode: v as JudgeConfig["mode"] })}>
-                    <SelectTrigger>
+                <Field label={t("Judge mode")} htmlFor="judge-mode">
+                  <Select
+                    value={cfg.mode ?? "closed"}
+                    onValueChange={(v) =>
+                      dispatch({ type: "configChanged", patch: { mode: v as JudgeConfig["mode"] } })
+                    }
+                  >
+                    <SelectTrigger id="judge-mode">
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent>
@@ -361,23 +389,26 @@ function JudgeCard() {
                     </SelectContent>
                   </Select>
                 </Field>
-                <Field label={t("Model judge timeout (seconds)")}>
+                <Field label={t("Model judge timeout (seconds)")} htmlFor="judge-timeout">
                   <Input
+                    id="judge-timeout"
                     type="number"
                     min={1}
                     value={cfg.timeout_seconds}
                     onChange={(e) => {
                       const n = parseInt(e.target.value, 10);
-                      if (n > 0) patch({ timeout_seconds: n });
+                      if (n > 0) dispatch({ type: "configChanged", patch: { timeout_seconds: n } });
                     }}
                   />
                 </Field>
-                <Field label={t("When the model fails (error / timeout / unparsable)")}>
+                <Field label={t("When the model fails (error / timeout / unparsable)")} htmlFor="judge-fail-action">
                   <Select
                     value={cfg.fail_action}
-                    onValueChange={(v) => patch({ fail_action: v as JudgeConfig["fail_action"] })}
+                    onValueChange={(v) =>
+                      dispatch({ type: "configChanged", patch: { fail_action: v as JudgeConfig["fail_action"] } })
+                    }
                   >
-                    <SelectTrigger>
+                    <SelectTrigger id="judge-fail-action">
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent>
@@ -395,23 +426,29 @@ function JudgeCard() {
                 <p className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
                   {t('Human approval (when the model decides "ask")')}
                 </p>
-                <Field label={t("Approval wait timeout (seconds)")}>
+                <Field label={t("Approval wait timeout (seconds)")} htmlFor="judge-ask-timeout">
                   <Input
+                    id="judge-ask-timeout"
                     type="number"
                     min={5}
                     value={cfg.ask_timeout_seconds}
                     onChange={(e) => {
                       const n = parseInt(e.target.value, 10);
-                      if (n > 0) patch({ ask_timeout_seconds: n });
+                      if (n > 0) dispatch({ type: "configChanged", patch: { ask_timeout_seconds: n } });
                     }}
                   />
                 </Field>
-                <Field label={t("Default action after timeout")}>
+                <Field label={t("Default action after timeout")} htmlFor="judge-ask-timeout-action">
                   <Select
                     value={cfg.ask_timeout_action}
-                    onValueChange={(v) => patch({ ask_timeout_action: v as JudgeConfig["ask_timeout_action"] })}
+                    onValueChange={(v) =>
+                      dispatch({
+                        type: "configChanged",
+                        patch: { ask_timeout_action: v as JudgeConfig["ask_timeout_action"] },
+                      })
+                    }
                   >
-                    <SelectTrigger>
+                    <SelectTrigger id="judge-ask-timeout-action">
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent>
@@ -494,8 +531,9 @@ function RiskThresholdCard() {
             </p>
           </div>
           <div className="flex shrink-0 items-end gap-2">
-            <Field label={t("Minimum risk score (0-100)")}>
+            <Field label={t("Minimum risk score (0-100)")} htmlFor="intercept-risk-threshold">
               <Input
+                id="intercept-risk-threshold"
                 type="number"
                 min={0}
                 max={100}
@@ -536,17 +574,14 @@ export default function InterceptPage() {
   const rulesQuery = useQuery({ queryKey: queryKeys.interceptRules(), queryFn: api.interceptRules });
   const rules = rulesQuery.data ?? [];
   const loading = rulesQuery.isPending;
-  const rulesFresh = isFreshRead(rulesQuery);
-  const rulesError = rulesQuery.error;
+  const rulesRead = useReadState(queryKeys.interceptRules());
+  const rulesFresh = rulesRead.fresh;
   // header info bar: tools currently under interception
-  const scopeTools =
-    useQuery({ queryKey: queryKeys.interceptGetToolConfig(), queryFn: api.interceptGetToolConfig }).data
-      ?.enabled_tools ?? [];
+  const scopeQuery = useQuery({ queryKey: queryKeys.interceptGetToolConfig(), queryFn: api.interceptGetToolConfig });
+  const scopeSeen = useReadState(queryKeys.interceptGetToolConfig()).seen;
+  const scopeKnown = scopeQuery.data !== undefined;
+  const scopeTools = scopeQuery.data?.enabled_tools ?? [];
   const allTools = useQuery({ queryKey: queryKeys.tools(), queryFn: api.tools, enabled: false }).data ?? [];
-
-  React.useEffect(() => {
-    if (rulesError) toast.error(t("Failed to load interception rules"));
-  }, [rulesError]);
 
   const load = () => refreshQueries(queryClient, { queryKey: queryKeys.interceptRules() });
 
@@ -577,11 +612,6 @@ export default function InterceptPage() {
     dispatch({ type: "formFieldChanged", patch });
   }
 
-  function openNew() {
-    dispatch({ type: "newRuleOpened" });
-    if (draft.current) dispatch({ type: "formFieldChanged", patch: draft.current });
-  }
-
   const saveRequest = useMutation({
     mutationFn: (rule: InterceptRule | null) =>
       rule ? api.updateInterceptRule(rule.id, form) : api.createInterceptRule(form),
@@ -595,7 +625,13 @@ export default function InterceptPage() {
   });
   const saving = saveRequest.isPending;
 
+  function openNew() {
+    dispatch({ type: "newRuleOpened" });
+    if (draft.current) dispatch({ type: "formFieldChanged", patch: draft.current });
+  }
+
   function handleSave() {
+    if (editing && !rulesFresh) return;
     if (!form.name.trim()) {
       toast.error(t("Name cannot be empty"));
       return;
@@ -608,6 +644,7 @@ export default function InterceptPage() {
   }
 
   async function handleDelete(id: number) {
+    if (!rulesRead.seen) return;
     try {
       await api.deleteInterceptRule(id);
       toast.success(t("Rule deleted"));
@@ -634,13 +671,19 @@ export default function InterceptPage() {
         queryClient.cancelQueries({ queryKey: queryKeys.tools() }),
         queryClient.cancelQueries({ queryKey: queryKeys.interceptGetToolConfig() }),
       ]);
-      return Promise.all([
+      const [tools, cfg] = await Promise.allSettled([
         queryClient.fetchQuery({ queryKey: queryKeys.tools(), queryFn: api.tools }),
         queryClient.fetchQuery({ queryKey: queryKeys.interceptGetToolConfig(), queryFn: api.interceptGetToolConfig }),
       ]);
+      if (cfg.status === "rejected") throw cfg.reason;
+      if (tools.status === "rejected") throw tools.reason;
+      return cfg.value;
     },
-    onSuccess: ([, cfg]) => dispatch({ type: "scopeLoaded", enabledTools: cfg.enabled_tools }),
-    onError: (e) => toast.error(t("Load failed: {error}", { error: e.message })),
+    onSuccess: (cfg) => dispatch({ type: "scopeLoaded", enabledTools: cfg.enabled_tools }),
+    onError: (e) => {
+      if (isCancelledError(e) || e === queryClient.getQueryState(queryKeys.interceptGetToolConfig())?.error) return;
+      toast.error(t("Load failed: {error}", { error: e.message }));
+    },
   });
   const scopeLoading = scopeLoadRequest.isPending;
 
@@ -682,13 +725,21 @@ export default function InterceptPage() {
       {/* ---- interception scope info bar (shared by rule matching and the model fallback: tools outside the scope are handled by neither) ---- */}
       <div
         className={`flex items-center justify-between gap-3 rounded-lg border px-4 py-2.5 ${
-          scopeTools.length === 0 ? "border-amber-400/60 bg-amber-50/50 dark:bg-amber-950/20" : "bg-muted/40"
+          scopeKnown && scopeTools.length === 0
+            ? "border-amber-400/60 bg-amber-50/50 dark:bg-amber-950/20"
+            : "bg-muted/40"
         }`}
       >
         <div className="flex min-w-0 items-center gap-2 text-sm">
           <ListFilterIcon className="h-4 w-4 shrink-0 text-muted-foreground" />
           <span className="shrink-0 font-medium">{t("Interception scope")}</span>
-          {scopeTools.length === 0 ? (
+          {!scopeKnown ? (
+            !scopeSeen && scopeQuery.isError ? (
+              <ReadErrorNotice error={scopeQuery.error} onRetry={() => void scopeQuery.refetch()} />
+            ) : (
+              <span className="text-muted-foreground">{t("Loading…")}</span>
+            )
+          ) : scopeTools.length === 0 ? (
             <span className="text-amber-700 dark:text-amber-500">
               {t("No tools enabled — neither interception rules nor the model fallback take effect")}
             </span>
@@ -734,7 +785,11 @@ export default function InterceptPage() {
 
           <Card>
             <CardContent className="p-0">
-              {loading ? (
+              {!rulesRead.seen && rulesQuery.isError ? (
+                <div className="p-6">
+                  <ReadErrorNotice error={rulesQuery.error} onRetry={() => void load()} />
+                </div>
+              ) : loading ? (
                 <p className="p-6 text-sm text-muted-foreground">{t("Loading…")}</p>
               ) : rules.length === 0 ? (
                 <div className="flex flex-col items-center justify-center gap-2 py-16 text-center">
@@ -789,7 +844,11 @@ export default function InterceptPage() {
                           <ActionBadge action={rule.action} />
                         </TableCell>
                         <TableCell className="text-center">
-                          <Switch checked={rule.enabled} onCheckedChange={() => handleToggle(rule)} />
+                          <Switch
+                            checked={rule.enabled}
+                            aria-label={rule.name}
+                            onCheckedChange={() => handleToggle(rule)}
+                          />
                         </TableCell>
                         <TableCell>
                           <div className="flex items-center justify-end gap-0.5">
@@ -797,6 +856,8 @@ export default function InterceptPage() {
                               size="icon"
                               variant="ghost"
                               className="h-7 w-7"
+                              aria-label={t("Edit")}
+                              title={t("Edit")}
                               onClick={() => dispatch({ type: "editRuleOpened", rule })}
                               disabled={!rulesFresh}
                             >
@@ -806,6 +867,9 @@ export default function InterceptPage() {
                               size="icon"
                               variant="ghost"
                               className="h-7 w-7 text-destructive hover:text-destructive"
+                              aria-label={t("Delete")}
+                              title={t("Delete")}
+                              disabled={!rulesRead.seen}
                               onClick={() => handleDelete(rule.id)}
                             >
                               <Trash2Icon className="h-3.5 w-3.5" />
@@ -841,16 +905,18 @@ export default function InterceptPage() {
           </SheetHeader>
 
           <div className="flex-1 min-h-0 overflow-y-auto px-6 py-5 space-y-5">
-            <Field label={t("Name")}>
+            <Field label={t("Name")} htmlFor="rule-name">
               <Input
+                id="rule-name"
                 placeholder={t("Give the rule a name")}
                 value={form.name}
                 onChange={(e) => set({ name: e.target.value })}
               />
             </Field>
 
-            <Field label={t("Priority (higher numbers match first)")}>
+            <Field label={t("Priority (higher numbers match first)")} htmlFor="rule-priority">
               <Input
+                id="rule-priority"
                 type="number"
                 value={form.priority}
                 onChange={(e) => set({ priority: parseInt(e.target.value) || 0 })}
@@ -859,12 +925,12 @@ export default function InterceptPage() {
 
             <Separator />
 
-            <Field label={t("Match target")}>
+            <Field label={t("Match target")} htmlFor="rule-match-target">
               <Select
                 value={form.match_target}
                 onValueChange={(v) => set({ match_target: v as RuleForm["match_target"] })}
               >
-                <SelectTrigger>
+                <SelectTrigger id="rule-match-target">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
@@ -874,7 +940,7 @@ export default function InterceptPage() {
               </Select>
             </Field>
 
-            <Field label={t("Match type")}>
+            <Field label={t("Match type")} htmlFor="rule-match-type">
               <Select
                 value={form.match_type}
                 onValueChange={(v) => {
@@ -883,7 +949,7 @@ export default function InterceptPage() {
                   set(match_type === "argv" ? { match_type, match_target: "tool_input" } : { match_type });
                 }}
               >
-                <SelectTrigger>
+                <SelectTrigger id="rule-match-type">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
@@ -894,8 +960,9 @@ export default function InterceptPage() {
               </Select>
             </Field>
 
-            <Field label={t("Pattern")}>
+            <Field label={t("Pattern")} htmlFor="rule-pattern">
               <Input
+                id="rule-pattern"
                 placeholder={
                   form.match_type === "regex" ? "^Bash$" : form.match_type === "argv" ? '["git","push"]' : "rm -rf"
                 }
@@ -928,9 +995,9 @@ export default function InterceptPage() {
 
             <Separator />
 
-            <Field label={t("Interception policy")}>
+            <Field label={t("Interception policy")} htmlFor="rule-policy">
               <Select value={form.action} onValueChange={(v) => set({ action: v as InterceptAction })}>
-                <SelectTrigger>
+                <SelectTrigger id="rule-policy">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
@@ -950,8 +1017,10 @@ export default function InterceptPage() {
                 label={
                   form.action === "deny" ? t("Denial message (returned to the model)") : t("Approval note (optional)")
                 }
+                htmlFor="rule-message"
               >
                 <Textarea
+                  id="rule-message"
                   placeholder={form.action === "deny" ? t("Blocked by the security policy") : ""}
                   value={form.message}
                   onChange={(e) => set({ message: e.target.value })}
@@ -971,12 +1040,17 @@ export default function InterceptPage() {
                       {t("Handle automatically after the timeout instead of waiting")}
                     </p>
                   </div>
-                  <Switch checked={form.timeout_enabled} onCheckedChange={(v) => set({ timeout_enabled: v })} />
+                  <Switch
+                    checked={form.timeout_enabled}
+                    aria-label={t("Enable approval timeout")}
+                    onCheckedChange={(v) => set({ timeout_enabled: v })}
+                  />
                 </div>
                 {form.timeout_enabled && (
                   <div className="flex items-end gap-3">
-                    <Field label={t("Timeout (seconds)")}>
+                    <Field label={t("Timeout (seconds)")} htmlFor="rule-timeout-seconds">
                       <Input
+                        id="rule-timeout-seconds"
                         type="number"
                         min={5}
                         className="w-28"
@@ -987,12 +1061,12 @@ export default function InterceptPage() {
                         }}
                       />
                     </Field>
-                    <Field label={t("Timeout action")}>
+                    <Field label={t("Timeout action")} htmlFor="rule-timeout-action">
                       <Select
                         value={form.timeout_action}
                         onValueChange={(v) => set({ timeout_action: v as "deny" | "allow" })}
                       >
-                        <SelectTrigger className="w-32">
+                        <SelectTrigger id="rule-timeout-action" className="w-32">
                           <SelectValue />
                         </SelectTrigger>
                         <SelectContent>
@@ -1026,7 +1100,7 @@ export default function InterceptPage() {
             >
               {t("Cancel")}
             </Button>
-            <Button onClick={handleSave} disabled={saving}>
+            <Button onClick={handleSave} disabled={saving || (editing !== null && !rulesFresh)}>
               {saving ? t("Saving…") : t("Save")}
             </Button>
           </SheetFooter>
@@ -1066,7 +1140,8 @@ export default function InterceptPage() {
                       <div key={tool.key} className="flex items-center gap-3 rounded-md px-2 py-1.5 hover:bg-muted/50">
                         <Switch
                           id={`scope-${tool.key}`}
-                          checked={enabledTools.has(tool.key)}
+                          checked={enabledTools.has(tool.key) || gatedWithBash(tool.key, enabledTools)}
+                          disabled={gatedWithBash(tool.key, enabledTools)}
                           onCheckedChange={(v) => dispatch({ type: "scopeToolChecked", key: tool.key, checked: v })}
                         />
                         <label htmlFor={`scope-${tool.key}`} className="flex-1 min-w-0 cursor-pointer">
@@ -1096,8 +1171,8 @@ export default function InterceptPage() {
             </Button>
             <Button
               size="sm"
-              onClick={() => scopeSaveRequest.mutate([...enabledTools])}
-              disabled={scopeSaving || scopeLoading}
+              onClick={() => scopeLoadRequest.isSuccess && scopeSaveRequest.mutate([...enabledTools])}
+              disabled={scopeSaving || scopeLoading || !scopeLoadRequest.isSuccess}
             >
               {scopeSaving ? t("Saving…") : t("Save")}
             </Button>
